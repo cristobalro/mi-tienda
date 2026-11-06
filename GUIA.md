@@ -21,7 +21,7 @@ Funciona en **Windows** (como app instalada), y se puede revisar en **Mac** y en
 ## 2. Instalar en la computadora Windows de la tienda
 
 1. Abre **Microsoft Edge** o **Google Chrome**.
-2. Entra a la dirección de la app (la de GitHub Pages, por ejemplo `https://TU-USUARIO.github.io/mi-tienda/`).
+2. Entra a la dirección de la app (la de GitHub Pages, por ejemplo **https://cristobalro.github.io/mi-tienda/**).
 3. Arriba a la derecha aparece el botón amarillo **Instalar app** (o en el menú `···` → *Aplicaciones* → *Instalar este sitio como aplicación*).
 4. Listo: queda un ícono en el escritorio y en el menú Inicio. Se abre en su propia ventana, como cualquier programa.
 
