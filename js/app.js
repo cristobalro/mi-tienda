@@ -1,0 +1,1399 @@
+/* =====================================================================
+   Mi Tienda — punto de venta y administración para abarrotes
+   Basado en el diseño "Caja" original (mostrador + ticket con banda amarilla).
+   ===================================================================== */
+(() => {
+"use strict";
+const APP_VERSION = '1.0.0';
+
+/* ================= utilidades ================= */
+const $ = (s, el=document) => el.querySelector(s);
+const $$ = (s, el=document) => [...el.querySelectorAll(s)];
+const fmtMoney = new Intl.NumberFormat('es-MX',{style:'currency',currency:'MXN'});
+const money = v => fmtMoney.format(Number(v)||0);
+const r2 = v => Math.round(((Number(v)||0)+Number.EPSILON)*100)/100;
+const r3 = v => Math.round(((Number(v)||0)+Number.EPSILON)*1000)/1000;
+const num = v => { if (typeof v === 'number') return isFinite(v)?v:0; const n = parseFloat(String(v??'').replace(/[$,%\s]/g,'')); return isFinite(n)?n:0; };
+const pad = n => String(n).padStart(2,'0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const hhmm = iso => { const d = new Date(iso); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2,7);
+const esc = s => String(s??'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const norm = s => String(s??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().trim();
+const safeId = s => { let t = String(s??'').trim().replace(/[^A-Za-z0-9_\-.:@+]/g,'_').slice(0,120); if (!t || t==='.' || t==='..') t = 'p'+uid(); return t; };
+const qtyFmt = (q,u) => `${r3(q).toLocaleString('es-MX',{maximumFractionDigits:3})}${u==='kg'?' kg':''}`;
+const pct = v => (v===null || !isFinite(v)) ? '—' : `${Math.round(v*100)}%`;
+const parseYmd = s => { const [y,m,d] = String(s).split('-').map(Number); return new Date(y,m-1,d); };
+const fechaLarga = s => parseYmd(s).toLocaleDateString('es-MX',{weekday:'long',day:'numeric',month:'long'});
+const fechaCorta = s => parseYmd(s).toLocaleDateString('es-MX',{day:'numeric',month:'short'});
+const addDays = (s, n) => { const d = parseYmd(s); d.setDate(d.getDate()+n); return ymd(d); };
+const ls = {
+  get(k){ try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch { return null; } },
+  set(k,v){ try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+async function sha256(s){ try { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join(''); } catch { return 'plain:'+s; } }
+function toast(msg){ const r = $('#toastRoot'); r.innerHTML = `<div class="toast" role="status">${esc(msg)}</div>`; clearTimeout(toast.t); toast.t = setTimeout(()=>{ r.innerHTML=''; }, 3000); }
+
+/* ================= estado ================= */
+const S = {
+  modo:'admin', hoy: ymd(new Date()),
+  cfg:{nombre:'Mi tienda', direccion:'', telefono:'', mensaje:'¡Gracias por su compra!', fondo:500, margen:25, margenes:{}, ancho:32},
+  cart:[], mayTicket:false, chip:'fav', view:'vender',
+  draft:null, conteo:null, selAj:null, rango:'hoy', repCache:null, compraFiltro:''
+};
+const CFG_DEFAULT = {...S.cfg};
+const DEV = (() => { let d = ls.get('pos_equipo'); if (!d || !/^[a-z0-9]+$/.test(d)){ d = Math.random().toString(36).slice(2,8); ls.set('pos_equipo', d); } return d; })();
+const admin = () => S.modo === 'admin';
+
+/* Colecciones vivas (Map) del almacenamiento local */
+const M = c => Store.map(c);
+Object.defineProperty(S, 'compras', {get: () => M('compras')});
+Object.defineProperty(S, 'gastos', {get: () => M('gastos')});
+Object.defineProperty(S, 'provs', {get: () => M('proveedores')});
+Object.defineProperty(S, 'dia', {get: () => Store.get('dias', S.hoy)});
+
+/* Productos: el catálogo vive en "productos" y la existencia se calcula sumando
+   los movimientos de cada equipo ("stock"), así dos equipos nunca se pisan. */
+let _prods = new Map(), prodsDirty = true;
+function rebuildProds(){
+  const st = new Map();
+  for (const s of M('stock').values()){ const a = st.get(s.p) || {e:0, v:0}; a.e += num(s.e); a.v += num(s.v); st.set(s.p, a); }
+  const m = new Map();
+  for (const [id, p] of M('productos')){ const a = st.get(id) || {e:0, v:0}; m.set(id, {...p, id, existencia:r3(a.e), vendidos:r3(a.v)}); }
+  _prods = m; prodsDirty = false;
+}
+Object.defineProperty(S, 'prods', {get(){ if (prodsDirty) rebuildProds(); return _prods; }});
+
+/* ================= modelo ================= */
+const margenObj = cat => { const m = S.cfg.margenes && S.cfg.margenes[cat]; return (m !== undefined && m !== '' ? num(m) : num(S.cfg.margen||25)) / 100; };
+const sugerido = (costo, cat) => { const m = Math.min(0.9, margenObj(cat)); return costo > 0 ? Math.ceil(costo/(1-m)*2)/2 : 0; };
+const margenDe = (precio, costo) => precio > 0 ? (precio - costo)/precio : null;
+const mgClass = (m, cat) => { if (m === null) return ''; const o = margenObj(cat); return m < o - 0.05 ? 'bad' : m < o ? 'warn' : 'ok'; };
+const P = {
+  all(){ return [...S.prods.values()]; },
+  byCode(code){ const c = String(code).trim(); if (!c) return null; const p = S.prods.get(safeId(c)); if (p && p.codigo === c) return p; return P.all().find(x => x.codigo === c) || null; },
+  search(q, lim=12){ const t = norm(q); if (!t) return []; const words = t.split(/\s+/); return P.all().filter(p => { const h = norm(p.nombre + ' ' + (p.codigo||'') + ' ' + (p.categoria||'')); return words.every(w => h.includes(w)); }).sort((a,b) => (b.vendidos||0)-(a.vendidos||0)).slice(0,lim); },
+  save(p){ const {existencia, vendidos, ...doc} = p; doc.actualizado = new Date().toISOString(); Store.put('productos', doc.id, doc); prodsDirty = true; },
+  remove(id){ Store.del('productos', id); prodsDirty = true; },
+  addStock(pid, de, dv=0){ if (!pid || (!de && !dv)) return; const key = pid+'~'+DEV; const cur = Store.get('stock', key) || {p:pid, e:0, v:0}; Store.put('stock', key, {p:pid, e:r3(num(cur.e)+de), v:r3(num(cur.v)+dv)}); prodsDirty = true; },
+  setStock(pid, real){ const p = S.prods.get(pid); const cur = p ? num(p.existencia) : 0; P.addStock(pid, r3(real - cur)); },
+  cats(){ return [...new Set(P.all().map(p => (p.categoria||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'es')); },
+  provNames(){ return [...new Set([...[...S.provs.values()].map(p=>p.nombre), ...P.all().map(p => (p.proveedor||'').trim())].filter(Boolean))].sort((a,b)=>a.localeCompare(b,'es')); },
+  low(p){ return num(p.minimo) > 0 && num(p.existencia) <= num(p.minimo); },
+  costoRef(p){ return num(p.ultCosto) || num(p.costo); }
+};
+function saveDoc(coll, obj){ Store.put(coll, obj.id, obj); }
+function delDoc(coll, id){ Store.del(coll, id); }
+function saveCfg(){ Store.put('config', 'tienda', S.cfg); }
+function blankDia(){ return {fecha:S.hoy, turno:null, movs:[], cortes:[], entradas:[], ajustes:[]}; }
+function editDia(fn){ const d = structuredClone(S.dia || blankDia()); d.fecha = S.hoy; for (const k of ['movs','cortes','entradas','ajustes']) if (!Array.isArray(d[k])) d[k] = []; fn(d); Store.put('dias', S.hoy, d); }
+function ticketsDe(a, b){ const out = [], can = M('cancelaciones'); for (const c of M('tickets').values()){ if (c.fecha < a || c.fecha > b) continue; for (const t of (c.tickets||[])){ const k = can.get(t.id); out.push(k ? {...t, fecha:c.fecha, x:1, xt:k.xt} : {...t, fecha:c.fecha}); } } return out.sort((x,y)=>x.t.localeCompare(y.t)); }
+function todayTickets(){ return ticketsDe(S.hoy, S.hoy); }
+function turnoAbierto(){ return S.dia && S.dia.turno && S.dia.turno.abierto ? S.dia.turno : null; }
+function salidaCaja(monto, concepto){ const tu = turnoAbierto(); if (!tu) return false; editDia(d => d.movs.push({id:uid(), t:new Date().toISOString(), tu:tu.num, tipo:'salida', monto:r2(monto), concepto, modo:S.modo})); return true; }
+function resumenTurno(tu){
+  const tk = todayTickets().filter(t => t.tu === tu.num);
+  const ok = tk.filter(t => !t.x);
+  const by = m => r2(ok.filter(t => t.pago === m).reduce((a,t)=>a+t.total,0));
+  const movs = (S.dia?.movs||[]).filter(m => m.tu === tu.num);
+  const ent = r2(movs.filter(m=>m.tipo==='entrada').reduce((a,m)=>a+m.monto,0));
+  const sal = r2(movs.filter(m=>m.tipo==='salida').reduce((a,m)=>a+m.monto,0));
+  const ef = by('efectivo'), ta = by('tarjeta'), tr = by('transferencia');
+  return { tickets: ok.length, cancelados: tk.length-ok.length, total: r2(ef+ta+tr), ef, ta, tr, ent, sal, fondo: num(tu.fondo), esperado: r2(num(tu.fondo)+ef+ent-sal), utilidad: r2(ok.reduce((a,t)=>a+t.total-t.costo,0)), movs };
+}
+function precioLinea(p, q){
+  const may = num(p.precioMay) > 0 && (S.mayTicket || (num(p.minMay) > 0 && q >= num(p.minMay)));
+  return { precio: may ? num(p.precioMay) : num(p.precio), may };
+}
+/* Mezcla del día cuando dos equipos lo cambiaron a la vez */
+Sync.merge = (coll, local, remote) => {
+  if (coll !== 'dias') return null;
+  const out = {...remote, ...local};
+  for (const k of ['movs','cortes','entradas','ajustes']){ const m = new Map(); for (const x of (remote[k]||[])) m.set(x.id, x); for (const x of (local[k]||[])) m.set(x.id, x); out[k] = [...m.values()].sort((a,b)=>String(a.t||a.fin||'').localeCompare(String(b.t||b.fin||''))); }
+  const lt = local.turno, rt = remote.turno;
+  if (lt && rt){ out.turno = rt.num > lt.num ? rt : (rt.num === lt.num && !rt.abierto ? rt : lt); } else out.turno = lt || rt || null;
+  return out;
+};
+
+/* ================= carrito ================= */
+function saveCart(){ ls.set('pos_carrito', {cart:S.cart, may:S.mayTicket}); }
+function addToCart(p, q){
+  if (!p) return;
+  const line = S.cart.find(l => l.id === p.id && p.unidad !== 'kg' && !l.snap);
+  if (line) line.q = r3(line.q + q); else S.cart.push({id:p.id, q:r3(q)});
+  saveCart(); renderCart(); beep();
+  const last = $('#lines').lastElementChild; if (last && !line) last.scrollIntoView({block:'nearest'});
+}
+let actx = null;
+function beep(){ try { actx = actx || new (window.AudioContext||window.webkitAudioContext)(); const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = 1350; g.gain.value = 0.04; o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.06); } catch {} }
+function cartLines(){
+  return S.cart.map(l => { const p = l.snap || S.prods.get(l.id); if (!p) return null; const {precio, may} = l.snap ? {precio:num(l.snap.precio), may:false} : precioLinea(p, l.q); return { ...l, p, precio, may, imp: r2(precio*l.q) }; }).filter(Boolean);
+}
+function cartTotal(){ return r2(cartLines().reduce((a,l)=>a+l.imp,0)); }
+function renderCart(){
+  if (!admin() && S.mayTicket) S.mayTicket = false;
+  const L = cartLines(); const box = $('#lines');
+  if (!L.length) box.innerHTML = `<div class="empty"><strong>Sin productos</strong>Escanea un código o toca un producto para empezar.</div>`;
+  else box.innerHTML = L.map((l,i) => `
+    <div class="line">
+      <div class="nm">${esc(l.p.nombre)} ${l.may?'<span class="chip acc">mayoreo</span>':''}${l.snap?'<span class="chip warn">sin registrar</span>':''}</div>
+      <div class="tot">${money(l.imp)}</div>
+      <div class="meta">${money(l.precio)}${l.p.unidad==='kg'?'/kg':''} · ${esc(l.p.codigo||'sin código')}</div>
+      <div class="qty">
+        ${l.p.unidad==='kg' ? `<button data-gr="${i}" aria-label="Cambiar kilos" style="width:auto;padding:0 8px;font-family:var(--f-mono)">${qtyFmt(l.q,'kg')}</button>`
+          : `<button data-dec="${i}" aria-label="Quitar uno">−</button><input type="number" data-q="${i}" value="${l.q}" min="0" step="1" aria-label="Cantidad"><button data-inc="${i}" aria-label="Agregar uno">+</button>`}
+        <button class="x" data-del="${i}" aria-label="Quitar producto">✕</button>
+      </div>
+    </div>`).join('');
+  const n = L.reduce((a,l)=>a+(l.p.unidad==='kg'?1:l.q),0);
+  $('#cartTotal').textContent = money(cartTotal());
+  $('#artCount').textContent = `${r3(n)} ${n===1?'artículo':'artículos'}`;
+  $('#folioLbl').textContent = `Folio ${todayTickets().length+1} · ${S.hoy}`;
+  $('#mayBox').hidden = !admin();
+  $('#mayTicket').checked = S.mayTicket;
+  $('#btnCobrar').disabled = !L.length;
+}
+$('#lines').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.inc){ S.cart[+b.dataset.inc].q++; }
+  else if (b.dataset.dec){ const l = S.cart[+b.dataset.dec]; l.q = Math.max(0, l.q-1); if (!l.q) S.cart.splice(+b.dataset.dec,1); }
+  else if (b.dataset.del){ S.cart.splice(+b.dataset.del,1); }
+  else if (b.dataset.gr){ const i = +b.dataset.gr; const p = S.prods.get(S.cart[i].id); if (p) granelModal(p, i); return; }
+  saveCart(); renderCart();
+});
+$('#lines').addEventListener('change', e => {
+  const i = e.target.dataset.q; if (i === undefined) return;
+  const q = Math.max(0, Math.round(num(e.target.value)));
+  if (!q) S.cart.splice(+i,1); else S.cart[+i].q = q;
+  saveCart(); renderCart();
+});
+$('#mayTicket').addEventListener('change', e => { S.mayTicket = e.target.checked; saveCart(); renderCart(); });
+$('#btnVaciar').addEventListener('click', () => { if (!S.cart.length) return; S.cart = []; S.mayTicket = false; saveCart(); renderCart(); focusScan(); });
+$('#btnCobrar').addEventListener('click', () => cobrarModal());
+
+/* ================= escaneo ================= */
+let scanSel = 0, scanResults = [];
+const isTouch = () => matchMedia('(pointer: coarse)').matches;
+function focusScan(){ if (S.view === 'vender' && !$('#modalRoot').firstChild && !isTouch()) $('#scan').focus(); }
+function pickProduct(p, q=1){
+  $('#scan').value = ''; $('#scanMsg').innerHTML = ''; scanResults = [];
+  if (p.unidad === 'kg') granelModal(p); else addToCart(p, q);
+}
+function handleScan(rawIn){
+  const raw = (rawIn ?? $('#scan').value).trim();
+  if (!raw){ if (S.cart.length) cobrarModal(); return; }
+  let q = 1, code = raw;
+  const m = raw.match(/^(\d+(?:\.\d+)?)\s*\*\s*(.+)$/);
+  if (m){ q = num(m[1]) || 1; code = m[2].trim(); }
+  const p = P.byCode(code);
+  if (p) return pickProduct(p, q);
+  if (rawIn === undefined && scanResults.length) return pickProduct(scanResults[scanSel] || scanResults[0], q);
+  const r = P.search(code); if (r.length === 1 && rawIn === undefined) return pickProduct(r[0], q);
+  if (/^[0-9A-Za-z\-]{4,}$/.test(code)){
+    $('#scan').value = code;
+    $('#scanMsg').innerHTML = `<div class="banner warn" style="margin:8px 0 0"><p>El código <b class="mono">${esc(code)}</b> no está registrado.${admin()?'':' Véndelo como "Varios" y avisa a la encargada para que lo dé de alta.'}</p>
+      ${admin()?'<button class="btn primary" id="regNuevo">Registrar producto</button>':''}<button class="btn" id="regVarios">Vender como Varios</button></div>`;
+    if (admin()) $('#regNuevo').onclick = () => prodModal({codigo:code}, saved => { $('#scanMsg').innerHTML=''; $('#scan').value=''; if (saved) pickProduct(S.prods.get(saved.id) || saved, q); });
+    $('#regVarios').onclick = () => variosModal(code, q);
+  }
+}
+function variosModal(code, q=1){
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">Producto sin registrar</div><h2>Vender como Varios</h2><div class="muted small">Queda anotado en el reporte para darlo de alta después.</div></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div class="fgrid"><label class="field"><span>Qué es</span><input type="text" id="vaNom" placeholder="Ej. Veladora" autofocus></label><label class="field"><span>Precio por pieza</span><input type="number" id="vaPre" min="0" step="any" inputmode="decimal"></label><label class="field"><span>Piezas</span><input type="number" id="vaQ" min="1" step="1" value="${q}"></label></div>
+    <div class="modal-f"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="vaOk">Agregar</button></div>`);
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  const ok = () => { const pr = r2(num($('#vaPre',m).value)), qq = Math.max(1, Math.round(num($('#vaQ',m).value))); if (pr <= 0){ $('#vaPre',m).focus(); return; }
+    S.cart.push({id:'varios', q:qq, snap:{id:'varios', nombre:'Varios: '+($('#vaNom',m).value.trim()||'sin nombre'), codigo:code||'', precio:pr, costo:0, unidad:'pza'}});
+    saveCart(); $('#scan').value=''; $('#scanMsg').innerHTML=''; closeModal(); renderCart(); };
+  $('#vaOk', m).onclick = ok;
+  m.addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); ok(); } });
+}
+$('#scan').addEventListener('keydown', e => {
+  if (e.key === 'Enter'){ e.preventDefault(); handleScan(); }
+  else if (e.key === 'ArrowDown' && scanResults.length){ e.preventDefault(); scanSel = Math.min(scanResults.length-1, scanSel+1); renderScanResults(); }
+  else if (e.key === 'ArrowUp' && scanResults.length){ e.preventDefault(); scanSel = Math.max(0, scanSel-1); renderScanResults(); }
+  else if (e.key === 'Escape'){ $('#scan').value=''; $('#scanMsg').innerHTML=''; scanResults=[]; }
+});
+$('#scan').addEventListener('input', () => {
+  const v = $('#scan').value.trim().replace(/^\d+(?:\.\d+)?\s*\*\s*/,'');
+  scanSel = 0;
+  if (v.length < 2 || /^\d{6,}$/.test(v)){ scanResults = []; $('#scanMsg').innerHTML=''; return; }
+  scanResults = P.search(v, 8); renderScanResults();
+});
+function renderScanResults(){
+  if (!scanResults.length){ $('#scanMsg').innerHTML = `<div class="hint">Sin coincidencias.</div>`; return; }
+  $('#scanMsg').innerHTML = `<div class="results">${scanResults.map((p,i)=>`<button data-pid="${esc(p.id)}" class="${i===scanSel?'sel':''}"><span>${esc(p.nombre)} <span class="muted small">${esc(p.codigo||'')}</span></span><span class="mono">${money(p.precio)}${p.unidad==='kg'?'/kg':''}</span></button>`).join('')}</div>`;
+}
+$('#scanMsg').addEventListener('click', e => { const b = e.target.closest('[data-pid]'); if (b){ const p = S.prods.get(b.dataset.pid); if (p) pickProduct(p); } });
+
+/* Escáner con la cámara (celulares Android y Chrome/Edge con cámara) */
+const camOK = 'BarcodeDetector' in window && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+$('#btnCam').hidden = !camOK;
+function camaraModal(onCode){
+  let stream = null, stop = false;
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">Cámara</div><h2>Apunta al código de barras</h2></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <video class="cam-video" id="camV" playsinline muted></video>
+    <p class="muted small" id="camMsg" style="margin-top:8px">Iniciando cámara…</p>
+    <div class="modal-f"><button class="btn" data-close>Cerrar</button></div>`, {onClose: () => { stop = true; if (stream) stream.getTracks().forEach(t => t.stop()); }});
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  (async () => {
+    try {
+      const det = new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e','code_128','code_39','itf','qr_code']});
+      stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+      const v = $('#camV', m); v.srcObject = stream; await v.play(); $('#camMsg', m).textContent = 'Buscando código…';
+      const loop = async () => { if (stop) return; try { const r = await det.detect(v); if (r && r.length){ const code = r[0].rawValue; closeModal(); onCode(code); return; } } catch {} requestAnimationFrame(loop); };
+      loop();
+    } catch (e) { const el = $('#camMsg', m); if (el) el.textContent = 'No se pudo abrir la cámara. Revisa que la app tenga permiso.'; }
+  })();
+}
+$('#btnCam').onclick = () => camaraModal(code => handleScan(code));
+
+/* ================= catálogo rápido ================= */
+function renderChips(){
+  const cats = P.cats();
+  const chips = [['fav','Favoritos'],['top','Más vendidos'],...cats.map(c=>['c:'+c,c])];
+  if (!chips.some(c=>c[0]===S.chip)) S.chip = 'fav';
+  $('#chips').innerHTML = chips.map(([k,l]) => `<button data-chip="${esc(k)}" aria-pressed="${k===S.chip}">${esc(l)}</button>`).join('');
+}
+$('#chips').addEventListener('click', e => { const b = e.target.closest('[data-chip]'); if (!b) return; S.chip = b.dataset.chip; renderChips(); renderGrid(); focusScan(); });
+function renderGrid(){
+  let list = P.all();
+  if (S.chip === 'fav'){ const f = list.filter(p=>p.fav); list = f.length ? f : list.sort((a,b)=>(b.vendidos||0)-(a.vendidos||0)); }
+  else if (S.chip === 'top') list = list.filter(p=>(p.vendidos||0)>0).sort((a,b)=>(b.vendidos||0)-(a.vendidos||0));
+  else if (S.chip.startsWith('c:')) list = list.filter(p => (p.categoria||'') === S.chip.slice(2)).sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
+  list = list.slice(0, 48);
+  if (!S.prods.size){ $('#pgrid').innerHTML = `<div class="empty" style="grid-column:1/-1"><strong>Aún no hay productos</strong>${admin()?'Ve a <a href="#productos">Productos</a> e importa tu Excel, o carga productos de ejemplo para probar.<div style="margin-top:10px"><button class="btn" id="btnEjemplos">Cargar productos de ejemplo</button></div>':'Pide a la encargada que cargue los productos.'}</div>`; const be = $('#btnEjemplos'); if (be) be.onclick = cargarEjemplos; return; }
+  if (!list.length){ $('#pgrid').innerHTML = `<div class="empty" style="grid-column:1/-1">Nada en esta sección todavía.</div>`; return; }
+  $('#pgrid').innerHTML = list.map(p => `<button class="tile" data-pid="${esc(p.id)}"><span class="n">${esc(p.nombre)}</span><span class="b"><span class="p">${money(p.precio)}${p.unidad==='kg'?'<small>/kg</small>':''}</span><span class="s ${P.low(p)?'low':''}">${qtyFmt(num(p.existencia), p.unidad)}</span></span></button>`).join('');
+}
+$('#pgrid').addEventListener('click', e => { const b = e.target.closest('[data-pid]'); if (!b) return; const p = S.prods.get(b.dataset.pid); if (p) pickProduct(p); });
+function cargarEjemplos(){
+  const ej = [
+    ['7501055300075','Refresco cola 600 ml','Bebidas','pza',13.5,18,24,12,true],
+    ['7501055310883','Agua natural 1 L','Bebidas','pza',7,12,30,12,true],
+    ['7501000111206','Pan blanco grande','Panadería','pza',38,48,8,4,true],
+    ['7501020515343','Leche entera 1 L','Lácteos','pza',23,29,20,10,true],
+    ['7501058619525','Huevo blanco 12 pzas','Abarrotes','pza',36,45,10,5,true],
+    ['7501011104019','Aceite vegetal 1 L','Abarrotes','pza',34,44,12,6,false],
+    ['7501030401018','Papas fritas 45 g','Botanas','pza',12,18,25,10,true],
+    ['7501000913213','Galletas marías 170 g','Galletas','pza',11,16,20,8,false],
+    ['','Frijol negro a granel','Granos','kg',24,32,25,5,false],
+    ['','Azúcar estándar a granel','Granos','kg',22,30,30,5,false],
+    ['','Tortillas de maíz','Tortillería','kg',18,24,15,0,true],
+    ['7501025403089','Jabón de barra 250 g','Limpieza','pza',14,20,15,6,false]
+  ];
+  for (const [codigo,nombre,categoria,unidad,costo,precio,ex,minimo,fav] of ej){
+    const id = codigo ? safeId(codigo) : 'p'+uid();
+    P.save({id, codigo, nombre, categoria, unidad, costo, ultCosto:costo, precio, precioMay:0, minMay:0, minimo, proveedor:'', fav, ejemplo:true});
+    P.addStock(id, ex);
+  }
+  toast('Se cargaron 12 productos de ejemplo. Bórralos desde Productos cuando cargues los tuyos.'); renderAll();
+}
+
+/* ================= modales ================= */
+let modalClose = null;
+function openModal(html, {wide=false, onClose=null}={}){
+  if (modalClose){ const cb = modalClose; modalClose = null; try { cb(); } catch {} }
+  $('#modalRoot').innerHTML = `<div class="modal-back"><div class="modal ${wide?'wide':''}" role="dialog" aria-modal="true">${html}</div></div>`;
+  modalClose = onClose;
+  const back = $('#modalRoot .modal-back');
+  back.addEventListener('mousedown', e => { if (e.target === back) closeModal(); });
+  const f = $('#modalRoot [autofocus]') || (!isTouch() && $('#modalRoot input,#modalRoot button')); if (f) setTimeout(()=>{ f.focus(); if (f.select) try{f.select();}catch{} }, 20);
+  return $('#modalRoot .modal');
+}
+function closeModal(){ const cb = modalClose; modalClose = null; $('#modalRoot').innerHTML = ''; if (cb) cb(); setTimeout(focusScan, 10); }
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('#modalRoot').firstChild){ e.preventDefault(); closeModal(); return; }
+  if (e.key === 'F2' && S.view === 'vender' && !$('#modalRoot').firstChild){ e.preventDefault(); if (S.cart.length) cobrarModal(); }
+});
+document.addEventListener('keydown', e => {
+  if (S.view !== 'vender' || $('#modalRoot').firstChild) return;
+  const t = e.target; if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
+  if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) $('#scan').focus();
+});
+
+function granelModal(p, idx){
+  const cur = idx !== undefined ? S.cart[idx].q : '';
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">Venta a granel</div><h2>${esc(p.nombre)}</h2><div class="mono muted">${money(p.precio)} por kg</div></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div class="fgrid">
+      <label class="field"><span>Kilos</span><input type="number" id="grKg" step="0.001" min="0" inputmode="decimal" value="${cur}" autofocus></label>
+      <label class="field"><span>o importe en pesos</span><input type="number" id="grImp" step="0.5" min="0" inputmode="decimal" value="${cur?r2(cur*num(p.precio)):''}"></label>
+    </div>
+    <div class="quick" style="margin-top:10px">${[0.25,0.5,1,2].map(k=>`<button data-kg="${k}">${k} kg</button>`).join('')}</div>
+    <div class="modal-f"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="grOk">${idx!==undefined?'Actualizar':'Agregar'}</button></div>`);
+  const kg = $('#grKg', m), imp = $('#grImp', m);
+  kg.oninput = () => { imp.value = kg.value ? r2(num(kg.value)*num(p.precio)) : ''; };
+  imp.oninput = () => { kg.value = imp.value && num(p.precio) ? r3(num(imp.value)/num(p.precio)) : ''; };
+  $$('[data-kg]', m).forEach(b => b.onclick = () => { kg.value = b.dataset.kg; kg.oninput(); });
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  const ok = () => { const q = r3(num(kg.value)); if (q <= 0){ kg.focus(); return; }
+    if (idx !== undefined) S.cart[idx].q = q; else S.cart.push({id:p.id, q});
+    saveCart(); closeModal(); renderCart(); };
+  $('#grOk', m).onclick = ok;
+  m.addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); ok(); } });
+}
+
+function cobrarModal(){
+  if (!S.cart.length) return;
+  if (!turnoAbierto()){ toast('Primero abre la caja con el fondo inicial.'); showView('vender'); $('#fondoIni')?.focus(); return; }
+  const total = cartTotal();
+  let metodo = 'efectivo';
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">Cobrar</div><div class="bigtotal">${money(total)}</div></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div class="seg" id="metodo" role="group" aria-label="Forma de pago" style="margin-bottom:14px"><button data-m="efectivo" aria-pressed="true">Efectivo</button><button data-m="tarjeta">Tarjeta</button><button data-m="transferencia">Transferencia</button></div>
+    <div id="efBox" class="stack">
+      <label class="field"><span>Recibido</span><input type="number" id="recibido" min="0" step="any" inputmode="decimal" autofocus style="font-size:1.4rem;font-family:var(--f-mono)"></label>
+      <div class="quick">${[['Exacto',total],...[20,50,100,200,500,1000].filter(v=>v>=total).slice(0,4).map(v=>['$'+v,v])].map(([l,v])=>`<button data-rec="${v}">${l}</button>`).join('')}</div>
+      <div class="cambio" id="cambioBox"><span>Cambio</span><strong id="cambio">$0.00</strong></div>
+    </div>
+    <div class="modal-f"><button class="btn" data-close>Regresar</button><button class="btn primary big" id="confirmar">Confirmar venta</button></div>`);
+  const rec = $('#recibido', m);
+  const upd = () => {
+    const box = $('#cambioBox', m);
+    if (rec.value === ''){ box.className='cambio'; box.firstElementChild.textContent='Cambio'; $('#cambio',m).textContent = money(0); return; }
+    const c = r2(num(rec.value) - total);
+    if (c < 0){ box.className='cambio falta'; box.firstElementChild.textContent='Falta'; $('#cambio',m).textContent = money(-c); }
+    else { box.className='cambio'; box.firstElementChild.textContent='Cambio'; $('#cambio',m).textContent = money(c); }
+  };
+  rec.oninput = upd;
+  $$('[data-rec]', m).forEach(b => b.onclick = () => { rec.value = b.dataset.rec; upd(); $('#confirmar',m).focus(); });
+  $$('#metodo button', m).forEach(b => b.onclick = () => { metodo = b.dataset.m; $$('#metodo button', m).forEach(x => x.setAttribute('aria-pressed', x===b)); $('#efBox', m).hidden = metodo !== 'efectivo'; if (metodo==='efectivo') rec.focus(); else $('#confirmar',m).focus(); });
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  const ok = () => {
+    let r = total;
+    if (metodo === 'efectivo'){ r = rec.value === '' ? total : num(rec.value); if (r2(r) < total){ rec.focus(); return; } }
+    const t = registrarVenta(metodo, r2(r));
+    if (t){ exitoModal(t); if (ls.get('auto_print')) imprimirTicket(t); }
+  };
+  $('#confirmar', m).onclick = ok;
+  m.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.tagName !== 'BUTTON'){ e.preventDefault(); ok(); } });
+}
+function registrarVenta(pago, recibido){
+  const tu = turnoAbierto(); if (!tu) return null;
+  const L = cartLines(); if (!L.length) return null;
+  const items = L.map(l => ({ p:l.snap?'varios':l.id, c:l.p.codigo||'', n:l.p.nombre, q:l.q, u:l.p.unidad==='kg'?'kg':'pza', pr:l.precio, co:num(l.p.costo), m:l.may?1:0, imp:l.imp, v:l.snap?1:0 }));
+  const total = r2(items.reduce((a,i)=>a+i.imp,0));
+  const costo = r2(items.reduce((a,i)=>a+i.q*i.co,0));
+  const folio = todayTickets().length + 1;
+  const t = { id:uid(), f:folio, t:new Date().toISOString(), tu:tu.num, items, total, costo, pago, rec: pago==='efectivo'?recibido:total, cam: pago==='efectivo'?r2(recibido-total):0, x:0, eq:DEV, modo:S.modo };
+  const pre = `${S.hoy}_${DEV}_`;
+  const mine = [...M('tickets').entries()].filter(([k]) => k.startsWith(pre)).sort((a,b)=>a[1].n-b[1].n);
+  let id, data; const last = mine[mine.length-1];
+  if (last && (last[1].tickets||[]).length < 80){ id = last[0]; data = {...last[1], tickets:[...(last[1].tickets||[]), t]}; }
+  else { id = pre + uid(); data = {fecha:S.hoy, n:Date.now(), eq:DEV, tickets:[t]}; }
+  Store.put('tickets', id, data);
+  for (const i of items){ if (i.v) continue; P.addStock(i.p, -i.q, i.q); }
+  S.cart = []; S.mayTicket = false; saveCart();
+  renderAll();
+  return {...t, fecha:S.hoy};
+}
+function exitoModal(t){
+  const m = openModal(`
+    <div class="stack" style="text-align:center;align-items:center">
+      <span class="chip ok">Venta ${t.f} registrada</span>
+      <div class="lbl" style="margin-top:6px">${t.pago==='efectivo'?'Cambio':'Pagado con '+t.pago}</div>
+      <div class="bigtotal">${money(t.pago==='efectivo'?t.cam:t.total)}</div>
+      <div class="muted small">Total ${money(t.total)}${t.pago==='efectivo'?' · recibido '+money(t.rec):''}</div>
+    </div>
+    <div class="modal-f" style="justify-content:center"><button class="btn" id="verTk">Ver ticket</button><button class="btn" id="impTk">Imprimir</button><button class="btn primary big" id="nueva" autofocus>Nueva venta</button></div>`);
+  $('#nueva', m).onclick = closeModal;
+  $('#verTk', m).onclick = () => ticketModal(t);
+  $('#impTk', m).onclick = () => imprimirTicket(t);
+}
+function ticketTexto(t){
+  const W_ = num(S.cfg.ancho) >= 40 ? 42 : 32, line = '-'.repeat(W_);
+  const center = s => { s = String(s); const p = Math.max(0, Math.floor((W_-s.length)/2)); return ' '.repeat(p)+s; };
+  const lr = (a,b) => { a = String(a); b = String(b); const sp = Math.max(1, W_ - a.length - b.length); return a + ' '.repeat(sp) + b; };
+  const d = new Date(t.t);
+  const out = [center(S.cfg.nombre||'Mi tienda')];
+  if (S.cfg.direccion) out.push(center(S.cfg.direccion));
+  if (S.cfg.telefono) out.push(center('Tel. '+S.cfg.telefono));
+  out.push(line, lr(`Folio ${t.f}`, `${d.toLocaleDateString('es-MX')} ${hhmm(t.t)}`), line);
+  for (const i of t.items){ out.push(i.n.slice(0,W_)); out.push(lr(`  ${qtyFmt(i.q,i.u)} x ${money(i.pr)}`, money(i.imp))); }
+  out.push(line, lr('TOTAL', money(t.total)), lr(`Pago (${t.pago})`, money(t.rec)));
+  if (t.pago === 'efectivo') out.push(lr('Cambio', money(t.cam)));
+  if (t.x) out.push(line, center('*** CANCELADO ***'));
+  out.push(line, center(S.cfg.mensaje||''));
+  return out.join('\n');
+}
+function imprimirTicket(t){
+  const txt = ticketTexto(t); const ancho = num(S.cfg.ancho) >= 40 ? 80 : 58;
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Ticket ${t.f}</title><style>@page{size:${ancho}mm auto;margin:2mm}body{font:12px/1.35 Consolas,"Courier New",monospace;margin:0;width:${ancho-6}mm;color:#000}pre{white-space:pre-wrap;margin:0;font:inherit}</style></head><body><pre>${esc(txt)}</pre></body></html>`;
+  const f = document.createElement('iframe'); f.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0';
+  document.body.appendChild(f);
+  const d = f.contentWindow.document; d.open(); d.write(html); d.close();
+  setTimeout(() => { try { f.contentWindow.focus(); f.contentWindow.print(); } catch { toast('No se pudo abrir la impresión.'); } setTimeout(() => f.remove(), 60000); }, 150);
+}
+function ticketModal(t){
+  const txt = ticketTexto(t);
+  const m = openModal(`
+    <div class="modal-h"><h2>Ticket ${t.f}</h2><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div class="receipt">${esc(txt)}</div>
+    <div class="modal-f"><button class="btn" id="dlTk">Imprimir</button><button class="btn primary" data-close>Listo</button></div>`);
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  $('#dlTk', m).onclick = () => imprimirTicket(t);
+}
+
+/* ================= formulario de producto ================= */
+function prodModal(init={}, done){
+  const p = init.id ? {...init} : {codigo:'', nombre:'', categoria:'', unidad:'pza', costo:'', precio:'', precioMay:'', minMay:'', existencia:0, minimo:'', proveedor:'', fav:false, ...init};
+  const isNew = !init.id;
+  const cats = P.cats(), provs = P.provNames();
+  const hist = (p.hist||[]).slice().reverse();
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">${isNew?'Nuevo producto':'Editar producto'}</div><h2>${isNew?'Registrar producto':esc(p.nombre)}</h2></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <form id="pf" class="stack" novalidate>
+      <div class="fgrid">
+        <label class="field" style="grid-column:1/-1"><span>Nombre</span><input type="text" id="pf_nombre" value="${esc(p.nombre)}" ${p.codigo&&isNew?'autofocus':''} required></label>
+        <label class="field"><span>Código de barras</span><div class="row" style="flex-wrap:nowrap;gap:6px"><input type="text" id="pf_codigo" value="${esc(p.codigo)}" placeholder="Escanéalo aquí" ${!p.codigo&&isNew?'autofocus':''}>${camOK?'<button type="button" class="btn sm" id="pf_cam" aria-label="Escanear con la cámara">📷</button>':''}</div></label>
+        <label class="field"><span>Categoría</span><input type="text" id="pf_cat" value="${esc(p.categoria)}" list="pf_cats" autocomplete="off"></label>
+        <label class="field"><span>Se vende por</span><select id="pf_unidad"><option value="pza" ${p.unidad!=='kg'?'selected':''}>Pieza</option><option value="kg" ${p.unidad==='kg'?'selected':''}>Kilo (granel)</option></select></label>
+        <label class="field"><span>Proveedor principal</span><input type="text" id="pf_prov" value="${esc(p.proveedor||'')}" list="pf_provs" autocomplete="off"></label>
+      </div>
+      <datalist id="pf_cats">${cats.map(c=>`<option value="${esc(c)}">`).join('')}</datalist>
+      <datalist id="pf_provs">${provs.map(c=>`<option value="${esc(c)}">`).join('')}</datalist>
+      <div class="fgrid">
+        <label class="field"><span>Costo por pieza</span><input type="number" id="pf_costo" value="${esc(P.costoRef(p)||p.costo)}" min="0" step="any" inputmode="decimal"></label>
+        <label class="field"><span>Precio de venta</span><input type="number" id="pf_precio" value="${esc(p.precio)}" min="0" step="any" inputmode="decimal"></label>
+        <label class="field"><span>Precio mayoreo</span><input type="number" id="pf_may" value="${esc(p.precioMay||'')}" min="0" step="any" inputmode="decimal"></label>
+        <label class="field"><span>Mayoreo desde (pzas)</span><input type="number" id="pf_minmay" value="${esc(p.minMay||'')}" min="0" step="1"></label>
+      </div>
+      <div class="row small"><span id="pf_margen" class="muted"></span><button type="button" class="btn sm" id="pf_sug" hidden></button></div>
+      <div class="fgrid">
+        <label class="field"><span>Existencia</span><input type="number" id="pf_exist" value="${esc(p.existencia??0)}" step="any" inputmode="decimal"></label>
+        <label class="field"><span>Mínimo para resurtir</span><input type="number" id="pf_min" value="${esc(p.minimo||'')}" min="0" step="any"></label>
+      </div>
+      <label class="switch"><input type="checkbox" id="pf_fav" ${p.fav?'checked':''}> Mostrar en Favoritos de la caja</label>
+      ${hist.length?`<div class="stack" style="gap:6px"><div class="lbl">Últimas compras</div><div class="tablewrap"><table><thead><tr><th>Fecha</th><th>Proveedor</th><th class="r">Costo por pieza</th></tr></thead><tbody>${hist.map(h=>`<tr><td>${fechaCorta(h.f)}</td><td>${esc(h.prov||'—')}</td><td class="r num">${money(h.c)}</td></tr>`).join('')}</tbody></table></div></div>`:''}
+      <div class="small" id="pf_err" role="alert" style="color:var(--bad)"></div>
+      <div class="modal-f" style="justify-content:space-between">
+        <div id="pf_delbox">${isNew?'':'<button type="button" class="btn danger" id="pf_del">Eliminar</button>'}</div>
+        <div class="row"><button type="button" class="btn" data-close>Cancelar</button><button type="submit" class="btn primary">Guardar</button></div>
+      </div>
+    </form>`, {wide: hist.length > 0});
+  const marg = () => { const c = num($('#pf_costo',m).value), pr = num($('#pf_precio',m).value), cat = $('#pf_cat',m).value.trim(); const mg = margenDe(pr, c);
+    $('#pf_margen',m).innerHTML = c>0 && pr>0 ? `Ganas <b>${money(pr-c)}</b> por ${$('#pf_unidad',m).value==='kg'?'kilo':'pieza'} · margen <span class="mg ${mgClass(mg,cat)}">${pct(mg)}</span> (objetivo ${Math.round(margenObj(cat)*100)}%)` : 'Pon costo y precio para ver tu margen.';
+    const sg = sugerido(c, cat); const b = $('#pf_sug',m); b.hidden = !(c>0) || sg === pr; b.textContent = `Usar precio sugerido ${money(sg)}`; b.onclick = () => { $('#pf_precio',m).value = sg; marg(); }; };
+  ['#pf_costo','#pf_precio','#pf_unidad','#pf_cat'].forEach(s => $(s,m).addEventListener('input', marg)); marg();
+  $$('[data-close]', m).forEach(b => b.onclick = () => { closeModal(); done && done(null); });
+  $('#pf_codigo', m).addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); $('#pf_nombre',m).focus(); } });
+  const pc = $('#pf_cam', m); if (pc) pc.onclick = () => {
+    // guarda lo escrito, abre cámara y regresa al formulario con el código
+    const snap = {...p, id:p.id, nombre:$('#pf_nombre',m).value, categoria:$('#pf_cat',m).value, unidad:$('#pf_unidad',m).value, proveedor:$('#pf_prov',m).value, costo:$('#pf_costo',m).value, ultCosto:0, precio:$('#pf_precio',m).value, precioMay:$('#pf_may',m).value, minMay:$('#pf_minmay',m).value, existencia:$('#pf_exist',m).value, minimo:$('#pf_min',m).value, fav:$('#pf_fav',m).checked};
+    camaraModal(code => prodModal(isNew ? {...snap, id:undefined, codigo:code} : {...snap, codigo:code}, done));
+  };
+  const del = $('#pf_del', m);
+  if (del) del.onclick = () => {
+    $('#pf_delbox', m).innerHTML = `<div class="confirmrow"><span class="small">¿Eliminar este producto?</span><button type="button" class="btn danger solid" id="pf_delok">Sí, eliminar</button><button type="button" class="btn" id="pf_delno">No</button></div>`;
+    $('#pf_delok', m).onclick = () => { P.remove(p.id); closeModal(); toast('Producto eliminado'); renderAll(); done && done(null); };
+    $('#pf_delno', m).onclick = () => { $('#pf_delbox', m).innerHTML = '<button type="button" class="btn danger" id="pf_del2">Eliminar</button>'; $('#pf_del2', m).onclick = del.onclick; };
+  };
+  $('#pf', m).addEventListener('submit', e => {
+    e.preventDefault();
+    const nombre = $('#pf_nombre',m).value.trim(), codigo = $('#pf_codigo',m).value.trim(), precio = num($('#pf_precio',m).value);
+    const err = $('#pf_err', m);
+    if (!nombre){ err.textContent = 'Escribe el nombre del producto.'; $('#pf_nombre',m).focus(); return; }
+    if (precio <= 0){ err.textContent = 'Pon el precio de venta.'; $('#pf_precio',m).focus(); return; }
+    if (codigo){ const other = P.byCode(codigo); if (other && other.id !== p.id){ err.textContent = `Ese código ya es de "${other.nombre}".`; return; } }
+    let id = p.id;
+    if (!id) { id = codigo ? safeId(codigo) : 'p'+uid(); if (S.prods.has(id)) id = 'p'+uid(); }
+    const costo = num($('#pf_costo',m).value); const prev = S.prods.get(id) || {};
+    const np = { ...prev, id, codigo, nombre, categoria:$('#pf_cat',m).value.trim(), unidad:$('#pf_unidad',m).value, proveedor:$('#pf_prov',m).value.trim(),
+      costo: costo !== P.costoRef(prev) ? costo : num(prev.costo), ultCosto: costo, precio, precioMay:num($('#pf_may',m).value), minMay:num($('#pf_minmay',m).value),
+      minimo:num($('#pf_min',m).value), fav:$('#pf_fav',m).checked };
+    delete np.ejemplo;
+    const nuevaEx = r3(num($('#pf_exist',m).value)); const exAnt = num(prev.existencia);
+    P.save(np); if (nuevaEx !== exAnt) P.addStock(id, r3(nuevaEx - exAnt));
+    closeModal(); toast(isNew?'Producto registrado':'Cambios guardados'); renderAll(); done && done(np);
+  });
+}
+
+/* ================= caja y corte ================= */
+function renderCajaCerrada(){
+  const box = $('#cajaCerrada');
+  if (turnoAbierto()){ box.innerHTML = ''; return; }
+  const n = (S.dia?.cortes||[]).length;
+  box.innerHTML = `<div class="banner warn"><p><b>La caja está cerrada.</b> ${n?'Ya se hizo '+n+' corte'+(n>1?'s':'')+' hoy. Abre otro turno para seguir vendiendo.':'Ábrela con el dinero que hay en el cajón para empezar a vender.'}</p>
+    <label class="row small" style="gap:6px">Fondo <input type="number" id="fondoIni" value="${num(S.cfg.fondo)}" min="0" step="any" style="width:110px;font-family:var(--f-mono)" aria-label="Fondo inicial"></label>
+    <button class="btn primary" id="btnAbrir">Abrir caja</button></div>`;
+  $('#btnAbrir').onclick = () => abrirCaja(num($('#fondoIni').value));
+  $('#fondoIni').onkeydown = e => { if (e.key === 'Enter') abrirCaja(num($('#fondoIni').value)); };
+}
+function abrirCaja(fondo){
+  editDia(d => { const nn = Math.max(d.turno?.num||0, ...(d.cortes||[]).map(c=>c.tu||0)) + 1; d.turno = {num:nn, inicio:new Date().toISOString(), fondo:r2(fondo), abierto:1, eq:DEV}; });
+  toast('Caja abierta'); renderAll(); focusScan();
+}
+function renderCaja(){
+  const tu = turnoAbierto(), cols = $('#cajaCols');
+  if (!tu){
+    cols.innerHTML = `<div class="card stack"><h3>Caja cerrada</h3><p class="muted">Abre un turno para registrar ventas y movimientos de efectivo.</p>
+      <div class="row"><label class="field" style="max-width:180px"><span>Fondo inicial</span><input type="number" id="fondoIni2" value="${num(S.cfg.fondo)}" min="0" step="any"></label><button class="btn primary" id="btnAbrir2" style="align-self:flex-end">Abrir caja</button></div></div>` + (admin()?cortesCard():'');
+    $('#btnAbrir2').onclick = () => abrirCaja(num($('#fondoIni2').value));
+  } else {
+    const r = resumenTurno(tu);
+    const resumen = admin() ? `
+      <div class="card stack">
+        <div class="spread"><h3>Turno ${tu.num}</h3><span class="chip ok">Abierta desde ${hhmm(tu.inicio)}</span></div>
+        <div class="sum">
+          <span>Fondo inicial</span><span class="num">${money(r.fondo)}</span>
+          <span>Ventas en efectivo</span><span class="num">${money(r.ef)}</span>
+          <span>Entradas de efectivo</span><span class="num">${money(r.ent)}</span>
+          <span>Salidas de efectivo</span><span class="num">−${money(r.sal)}</span>
+          <span class="tot">Debe haber en el cajón</span><span class="num tot">${money(r.esperado)}</span>
+        </div>
+        <div class="sum muted small">
+          <span>Ventas con tarjeta</span><span class="num">${money(r.ta)}</span>
+          <span>Ventas por transferencia</span><span class="num">${money(r.tr)}</span>
+          <span>Total vendido (${r.tickets} ventas)</span><span class="num">${money(r.total)}</span>
+        </div>
+      </div>` : `
+      <div class="card stack">
+        <div class="spread"><h3>Turno ${tu.num}</h3><span class="chip ok">Abierta desde ${hhmm(tu.inicio)}</span></div>
+        <div class="sum"><span>Ventas registradas</span><span class="num">${r.tickets}</span><span>Fondo con el que abriste</span><span class="num">${money(r.fondo)}</span></div>
+      </div>`;
+    cols.innerHTML = resumen + `
+      <div class="card stack">
+        <h3>Meter o sacar efectivo</h3>
+        <p class="muted small">Por ejemplo: pago a un repartidor, cambio que trajeron, un retiro.</p>
+        <div class="seg" id="movTipo" role="group"><button data-t="salida" aria-pressed="true">Salida</button><button data-t="entrada">Entrada</button></div>
+        <div class="fgrid"><label class="field"><span>Monto</span><input type="number" id="movMonto" min="0" step="any" inputmode="decimal"></label><label class="field"><span>Concepto</span><input type="text" id="movConc" placeholder="Pago al de los refrescos"></label></div>
+        <div class="row"><button class="btn" id="movOk">Registrar</button></div>
+        ${r.movs.length?`<div class="tablewrap"><table><tbody>${r.movs.map(mv=>`<tr><td class="mono">${hhmm(mv.t)}</td><td>${esc(mv.concepto||'')}</td><td class="r num dif ${mv.tipo==='salida'?'neg':'pos'}">${mv.tipo==='salida'?'−':'+'}${money(mv.monto)}</td></tr>`).join('')}</tbody></table></div>`:''}
+      </div>
+      <div class="card stack">
+        <h3>Hacer corte</h3>
+        ${admin()?'':'<p class="muted small">Cuenta todo el efectivo del cajón, incluido el fondo, y escribe el total.</p>'}
+        <label class="field"><span>Efectivo contado en el cajón</span><input type="number" id="corteCont" min="0" step="any" inputmode="decimal" style="font-family:var(--f-mono);font-size:1.2rem"></label>
+        ${admin()?'<div class="cambio" id="corteDif"><span>Diferencia</span><strong>—</strong></div>':''}
+        <label class="field"><span>Nota (opcional)</span><input type="text" id="corteNota"></label>
+        <div id="corteBox"><button class="btn primary" id="corteOk">Cerrar turno</button></div>
+      </div>` + (admin()?cortesCard():'');
+    let tipo = 'salida';
+    $$('#movTipo button').forEach(b => b.onclick = () => { tipo = b.dataset.t; $$('#movTipo button').forEach(x=>x.setAttribute('aria-pressed', x===b)); });
+    $('#movOk').onclick = () => {
+      const monto = r2(num($('#movMonto').value)); if (monto <= 0){ $('#movMonto').focus(); return; }
+      const concepto = $('#movConc').value.trim() || (tipo==='salida'?'Salida':'Entrada');
+      editDia(d => d.movs.push({id:uid(), t:new Date().toISOString(), tu:tu.num, tipo, monto, concepto, modo:S.modo}));
+      toast('Movimiento registrado'); renderCaja();
+    };
+    const cont = $('#corteCont');
+    if (admin()) cont.oninput = () => { const box = $('#corteDif'); if (cont.value===''){ box.className='cambio'; box.lastElementChild.textContent='—'; box.firstElementChild.textContent='Diferencia'; return; }
+      const dif = r2(num(cont.value) - r.esperado); box.className = 'cambio' + (dif<0?' falta':''); box.firstElementChild.textContent = dif<0?'Faltante':dif>0?'Sobrante':'Cuadra exacto'; box.lastElementChild.textContent = money(Math.abs(dif)); };
+    $('#corteOk').onclick = () => {
+      if (cont.value === ''){ cont.focus(); toast('Escribe cuánto efectivo contaste.'); return; }
+      $('#corteBox').innerHTML = `<div class="confirmrow"><span class="small">¿Cerrar el turno ${tu.num}?</span><button class="btn primary" id="corteSi">Sí, cerrar</button><button class="btn" id="corteNo">No</button></div>`;
+      $('#corteNo').onclick = () => renderCaja();
+      $('#corteSi').onclick = () => {
+        const rr = resumenTurno(tu), contado = r2(num(cont.value));
+        editDia(d => { d.cortes.push({id:uid(), tu:tu.num, inicio:tu.inicio, fin:new Date().toISOString(), fondo:rr.fondo, ef:rr.ef, ta:rr.ta, tr:rr.tr, ent:rr.ent, sal:rr.sal, esperado:rr.esperado, contado, dif:r2(contado-rr.esperado), tickets:rr.tickets, cancelados:rr.cancelados, total:rr.total, utilidad:rr.utilidad, nota:$('#corteNota').value.trim(), ciego: admin()?0:1}); d.turno = {...d.turno, abierto:0}; });
+        renderCaja(); renderAll();
+        if (admin()) { toast('Corte guardado'); return; }
+        const mm = openModal(`<div class="stack" style="text-align:center;align-items:center"><span class="chip ok">Corte guardado</span><h2>Turno ${tu.num} cerrado</h2><p class="muted">Entrega el efectivo y la nota a la encargada.</p></div><div class="modal-f" style="justify-content:center"><button class="btn primary" id="okCorte" autofocus>Listo</button></div>`);
+        $('#okCorte', mm).onclick = closeModal;
+      };
+    };
+  }
+  renderVentasHoy();
+}
+function cortesCard(){
+  const cs = S.dia?.cortes||[]; if (!cs.length) return '';
+  return `<div class="card stack"><h3>Cortes de hoy</h3><div class="tablewrap"><table><thead><tr><th>Turno</th><th>Horario</th><th class="r">Debía haber</th><th class="r">Contado</th><th class="r">Diferencia</th></tr></thead><tbody>
+    ${cs.map(c=>`<tr><td>${c.tu}${c.ciego?' <span class="chip">ciego</span>':''}</td><td class="mono">${hhmm(c.inicio)}–${hhmm(c.fin)}</td><td class="r num">${money(c.esperado)}</td><td class="r num">${money(c.contado)}</td><td class="r dif ${c.dif<0?'neg':c.dif>0?'pos':''}">${c.dif>0?'+':''}${money(c.dif)}</td></tr>`).join('')}</tbody></table></div></div>`;
+}
+function renderVentasHoy(){
+  const tk = todayTickets().slice().reverse(); const tu = turnoAbierto();
+  const ok = tk.filter(t=>!t.x);
+  $('#ventasHoyLbl').textContent = tk.length ? (admin() ? `${ok.length} ventas · ${money(ok.reduce((a,t)=>a+t.total,0))}` : `${ok.length} ventas`) : '';
+  if (!tk.length){ $('#ventasHoy').innerHTML = `<div class="card empty"><strong>Todavía no hay ventas hoy</strong>Aparecerán aquí en cuanto se cobre la primera.</div>`; return; }
+  $('#ventasHoy').innerHTML = `<div class="tablewrap"><table><thead><tr><th>Folio</th><th>Hora</th><th>Artículos</th><th>Pago</th><th class="r">Total</th><th></th></tr></thead><tbody>
+    ${tk.map(t=>`<tr><td class="mono">${t.f}</td><td class="mono">${hhmm(t.t)}</td><td style="min-width:180px">${esc(t.items.map(i=>i.n).join(', ').slice(0,90))}</td><td>${t.x?'<span class="chip bad">cancelada</span>':esc(t.pago)}</td><td class="r num" style="${t.x?'text-decoration:line-through;color:var(--muted)':''}">${money(t.total)}</td>
+      <td class="r" style="white-space:nowrap"><button class="btn ghost sm" data-ver="${t.id}">Ver</button>${admin() && !t.x && tu && t.tu===tu.num?`<span data-cbox="${t.id}"><button class="btn ghost sm" style="color:var(--bad)" data-can="${t.id}">Cancelar</button></span>`:''}</td></tr>`).join('')}
+    </tbody></table></div>${admin()?'':'<p class="muted small" style="margin-top:8px">Para cancelar una venta, pide a la encargada que lo haga desde administración.</p>'}`;
+}
+$('#ventasHoy').addEventListener('click', e => {
+  const v = e.target.closest('[data-ver]'); if (v){ const t = todayTickets().find(x=>x.id===v.dataset.ver); if (t) ticketModal(t); return; }
+  const c = e.target.closest('[data-can]');
+  if (c){ const id = c.dataset.can; $(`[data-cbox="${id}"]`).innerHTML = `<span class="confirmrow"><span class="small">¿Cancelar?</span><button class="btn danger solid sm" data-cansi="${id}">Sí</button><button class="btn sm" data-canno>No</button></span>`; return; }
+  if (e.target.closest('[data-canno]')){ renderVentasHoy(); return; }
+  const si = e.target.closest('[data-cansi]'); if (si) cancelarVenta(si.dataset.cansi);
+});
+function cancelarVenta(id){
+  if (!admin()) return;
+  const t = todayTickets().find(x => x.id === id); if (!t || t.x) return;
+  // la cancelación se guarda aparte para no chocar con el equipo que registró la venta
+  Store.put('cancelaciones', id, {fecha:t.fecha, xt:new Date().toISOString(), eq:DEV});
+  for (const it of t.items){ if (it.v) continue; P.addStock(it.p, it.q, -it.q); }
+  toast(`Venta ${t.f} cancelada; la mercancía regresó al inventario`); renderAll();
+}
+
+/* ================= compras ================= */
+function newDraft(){ return {id:uid(), prov:'', fecha:S.hoy, folio:'', pago:'contado', dias:0, sinIva:false, lines:[]}; }
+function saveDraft(){ ls.set('pos_compra_borrador', S.draft); }
+function lineCalc(l, sinIva){
+  const pzas = r3(num(l.cant)*Math.max(1,num(l.porCaja)) + num(l.reg));
+  const base = r2(num(l.cant)*num(l.costo)*(1-num(l.desc)/100));
+  const iva = sinIva ? r2(base*num(l.iva)/100) : 0;
+  const imp = r2(base + iva);
+  const cr = pzas > 0 ? imp/pzas : 0;
+  return {pzas, base, iva, imp, cr: Math.round(cr*10000)/10000};
+}
+function draftTotals(d){ let sub=0, iva=0; for (const l of d.lines){ const c = lineCalc(l, d.sinIva); sub += c.base; iva += c.iva; } return {sub:r2(sub), iva:r2(iva), total:r2(sub+iva)}; }
+function findProv(name){ return [...S.provs.values()].find(p => norm(p.nombre) === norm(name)); }
+function renderCompras(){
+  const box = $('#comprasBox');
+  const list = [...S.compras.values()].sort((a,b)=>(b.t||'').localeCompare(a.t||''));
+  const mes = S.hoy.slice(0,7);
+  const delMes = list.filter(c => (c.fecha||'').startsWith(mes));
+  const porPagar = list.filter(c => c.pago === 'credito' && !c.pagada).sort((a,b)=>(a.vence||'').localeCompare(b.vence||''));
+  const vencidas = porPagar.filter(c => c.vence && c.vence < S.hoy);
+  const bajos = P.all().filter(p => { const c = P.costoRef(p); const mg = margenDe(num(p.precio), c); return c > 0 && mg !== null && mg < margenObj(p.categoria); }).length;
+  box.innerHTML = `
+    <div class="spread" style="margin-bottom:12px"><h2>Compras</h2><div class="row"><button class="btn" id="btnProvs">Proveedores (${S.provs.size})</button>${S.draft?'':'<button class="btn primary" id="btnNuevaCompra">Nueva compra</button>'}</div></div>
+    <div class="kpis" style="margin-bottom:16px">
+      <div class="kpi"><div class="lbl">Comprado este mes</div><div class="v">${money(delMes.reduce((a,c)=>a+num(c.total),0))}</div><div class="d">${delMes.length} compras</div></div>
+      <div class="kpi ${vencidas.length?'neg':''}"><div class="lbl">Por pagar a proveedores</div><div class="v">${money(porPagar.reduce((a,c)=>a+num(c.total),0))}</div><div class="d">${porPagar.length} notas${vencidas.length?` · ${vencidas.length} vencidas`:''}</div></div>
+      <div class="kpi"><div class="lbl">Productos con margen bajo</div><div class="v">${bajos}</div><div class="d">debajo de tu objetivo · <a href="#productos" class="small">ver</a></div></div>
+    </div>
+    ${S.draft ? draftHTML() : ''}
+    <div class="stack" style="margin-top:16px">
+      ${porPagar.length?`<h3>Por pagar</h3><div class="tablewrap"><table><thead><tr><th>Vence</th><th>Proveedor</th><th>Folio</th><th class="r">Total</th><th></th></tr></thead><tbody>${porPagar.map(c=>`<tr><td>${c.vence<S.hoy?'<span class="chip bad">vencida</span> ':c.vence<=addDays(S.hoy,3)?'<span class="chip warn">pronto</span> ':''}${fechaCorta(c.vence)}</td><td>${esc(c.prov)}</td><td class="mono small">${esc(c.folio||'—')}</td><td class="r num">${money(c.total)}</td><td class="r"><span data-pbox="${c.id}"><button class="btn sm" data-pagar="${c.id}">Marcar pagada</button></span></td></tr>`).join('')}</tbody></table></div>`:''}
+      <div class="spread"><h3>Compras registradas</h3><input type="search" id="cFiltro" placeholder="Filtrar por proveedor o producto" value="${esc(S.compraFiltro)}" style="max-width:280px" aria-label="Filtrar compras"></div>
+      <div id="cLista"></div>
+    </div>`;
+  renderComprasLista(list);
+  $('#btnProvs').onclick = provsModal;
+  const nb = $('#btnNuevaCompra'); if (nb) nb.onclick = () => { S.draft = newDraft(); saveDraft(); renderCompras(); $('#cpProv').focus(); };
+  $('#cFiltro').oninput = e => { S.compraFiltro = e.target.value; renderComprasLista(list); };
+  if (S.draft) bindDraft();
+}
+function renderComprasLista(list){
+  const f = norm(S.compraFiltro);
+  const L = list.filter(c => !f || norm(c.prov+' '+(c.folio||'')+' '+c.items.map(i=>i.n).join(' ')).includes(f)).slice(0,100);
+  $('#cLista').innerHTML = !L.length ? `<div class="card empty"><strong>Sin compras todavía</strong>Registra la primera con "Nueva compra": se suma al inventario y ves tu margen.</div>`
+    : `<div class="tablewrap"><table><thead><tr><th>Fecha</th><th>Proveedor</th><th>Folio</th><th class="r">Productos</th><th>Pago</th><th class="r">Total</th><th></th></tr></thead><tbody>${L.map(c=>`<tr><td>${fechaCorta(c.fecha)}</td><td>${esc(c.prov)}</td><td class="mono small">${esc(c.folio||'—')}</td><td class="r">${c.items.length}</td><td>${c.pago==='credito'?(c.pagada?'<span class="chip ok">crédito · pagada</span>':'<span class="chip warn">crédito</span>'):c.pago==='caja'?'efectivo de caja':'contado'}</td><td class="r num">${money(c.total)}</td><td class="r"><button class="btn ghost sm" data-vcompra="${c.id}">Ver</button></td></tr>`).join('')}</tbody></table></div>`;
+}
+$('#comprasBox').addEventListener('click', e => {
+  const v = e.target.closest('[data-vcompra]'); if (v){ compraModal(S.compras.get(v.dataset.vcompra)); return; }
+  const pg = e.target.closest('[data-pagar]');
+  if (pg){ const id = pg.dataset.pagar; $(`[data-pbox="${id}"]`).innerHTML = `<span class="confirmrow"><button class="btn sm" data-pg2="${id}" data-con="caja">Con efectivo de la caja</button><button class="btn sm" data-pg2="${id}" data-con="otro">Transferencia u otro</button><button class="btn ghost sm" data-pgno aria-label="Cancelar">✕</button></span>`; return; }
+  if (e.target.closest('[data-pgno]')){ renderCompras(); return; }
+  const p2 = e.target.closest('[data-pg2]');
+  if (p2){ const c = S.compras.get(p2.dataset.pg2); if (!c) return;
+    if (p2.dataset.con === 'caja' && !salidaCaja(c.total, `Pago a ${c.prov}${c.folio?' folio '+c.folio:''}`)){ toast('Para pagar con efectivo de la caja, primero ábrela.'); return; }
+    saveDoc('compras', {...c, pagada:1, fpago:S.hoy, con:p2.dataset.con}); toast('Nota marcada como pagada'); renderCompras(); }
+});
+function draftHTML(){
+  const d = S.draft; const tot = draftTotals(d); const provs = P.provNames();
+  const rows = d.lines.map((l,i) => {
+    const p = S.prods.get(l.p); const c = lineCalc(l, d.sinIva); const cat = p?.categoria||'';
+    const prev = p ? P.costoRef(p) : 0; const ch = prev > 0 ? (c.cr - prev)/prev : null;
+    const precioAct = num(p?.precio); const mgAct = margenDe(precioAct, c.cr); const sg = sugerido(c.cr, cat);
+    const mgNew = margenDe(num(l.precioNuevo), c.cr);
+    const otros = p && p.costosProv ? Object.entries(p.costosProv).filter(([k,v]) => norm(k) !== norm(d.prov) && v.c > 0 && v.c < c.cr - 0.005).sort((a,b)=>a[1].c-b[1].c)[0] : null;
+    return `<tr>
+      <td style="min-width:170px"><b>${esc(l.n)}</b><div class="muted small">${r3(num(l.cant))} × ${num(l.porCaja)>1?'caja de '+num(l.porCaja):'pza'} a ${money(l.costo)}${num(l.desc)?` · −${num(l.desc)}%`:''}${num(l.reg)?` · +${num(l.reg)} de regalo`:''}${d.sinIva&&num(l.iva)?` · +IVA ${num(l.iva)}%`:''}</div>${otros?`<div class="small" style="color:var(--warn)">Con ${esc(otros[0])} te costó ${money(otros[1].c)}</div>`:''}</td>
+      <td class="r num">${qtyFmt(c.pzas)}</td>
+      <td class="r num">${money(c.imp)}</td>
+      <td class="r num"><b>${money(c.cr)}</b>${ch!==null&&Math.abs(ch)>=0.005?`<div class="small ${ch>0?'up':'down'}">${ch>0?'▲':'▼'} ${Math.abs(Math.round(ch*100))}% vs ${money(prev)}</div>`:''}</td>
+      <td class="r num">${money(precioAct)}<div class="small mg ${mgClass(mgAct,cat)}">${pct(mgAct)}</div></td>
+      <td class="r"><input type="number" data-pn="${i}" value="${num(l.precioNuevo)}" min="0" step="0.5" aria-label="Nuevo precio de venta de ${esc(l.n)}"><div class="small"><span class="mg ${mgClass(mgNew,cat)}">${pct(mgNew)}</span>${sg!==num(l.precioNuevo)?` · <button class="btn ghost sm" style="padding:0 4px" data-usg="${i}">usar ${money(sg)}</button>`:''}</div></td>
+      <td class="r"><button class="btn ghost sm" data-ldel="${i}" aria-label="Quitar">✕</button></td></tr>`;
+  }).join('');
+  return `<div class="card stack" style="border-color:var(--accent)">
+    <div class="spread"><h3>Nueva compra</h3><span id="dcBox"><button class="btn ghost sm" id="dDescartar">Descartar</button></span></div>
+    <div class="fgrid">
+      <label class="field"><span>Proveedor</span><input type="text" id="cpProv" list="cpProvs" value="${esc(d.prov)}" autocomplete="off"></label>
+      <datalist id="cpProvs">${provs.map(c=>`<option value="${esc(c)}">`).join('')}</datalist>
+      <label class="field"><span>Fecha</span><input type="date" id="cpFecha" value="${esc(d.fecha)}"></label>
+      <label class="field"><span>Folio de factura o nota</span><input type="text" id="cpFolio" value="${esc(d.folio)}"></label>
+      <label class="field"><span>Forma de pago</span><select id="cpPago"><option value="contado" ${d.pago==='contado'?'selected':''}>Contado (transferencia o mi dinero)</option><option value="caja" ${d.pago==='caja'?'selected':''}>Efectivo de la caja</option><option value="credito" ${d.pago==='credito'?'selected':''}>Crédito</option></select></label>
+      <label class="field" ${d.pago==='credito'?'':'hidden'} id="cpDiasBox"><span>Días de crédito</span><input type="number" id="cpDias" min="0" step="1" value="${num(d.dias)}"></label>
+    </div>
+    <label class="switch"><input type="checkbox" id="cpSinIva" ${d.sinIva?'checked':''}> Los costos de la factura vienen sin IVA (se lo sumo a cada producto)</label>
+    <div class="card" style="background:var(--surface-2)">
+      <div class="lbl" style="margin-bottom:8px">Agregar producto</div>
+      <input type="search" id="cpProd" placeholder="Escanea o busca el producto" autocomplete="off" aria-label="Producto">
+      <div id="cpRes"></div>
+      <div id="cpSel" class="small muted" style="margin:8px 0"></div>
+      <div class="calc">
+        <label class="field"><span>Cantidad</span><input type="number" id="cpCant" min="0" step="any" inputmode="decimal"></label>
+        <label class="field"><span>Piezas por caja</span><input type="number" id="cpPor" min="1" step="1" value="1"></label>
+        <label class="field"><span id="cpCostoLbl">Costo por pieza</span><input type="number" id="cpCosto" min="0" step="any" inputmode="decimal"></label>
+        <label class="field"><span>Piezas de regalo</span><input type="number" id="cpReg" min="0" step="1" value="0"></label>
+        <label class="field"><span>Descuento %</span><input type="number" id="cpDesc" min="0" max="100" step="any" value="0"></label>
+        <label class="field" ${d.sinIva?'':'hidden'} id="cpIvaBox"><span>IVA</span><select id="cpIva"><option value="16">16%</option><option value="0">0% (básicos)</option></select></label>
+        <button class="btn primary" id="cpAdd">Agregar</button>
+      </div>
+    </div>
+    ${d.lines.length?`<div class="tablewrap"><table><thead><tr><th>Producto</th><th class="r">Piezas</th><th class="r">Importe</th><th class="r">Costo real/pza</th><th class="r">Precio actual</th><th class="r">Nuevo precio</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="spread"><button class="btn sm" id="cpSugTodo">Poner precio sugerido a los de margen bajo</button>
+        <div class="sum" style="min-width:240px"><span>Subtotal</span><span class="num">${money(tot.sub)}</span>${d.sinIva?`<span>IVA</span><span class="num">${money(tot.iva)}</span>`:''}<span class="tot">Total de la compra</span><span class="num tot">${money(tot.total)}</span></div></div>
+      <div class="row" style="justify-content:flex-end"><span class="muted small">Al guardar se suma al inventario y se actualizan costo y precio de venta.</span><button class="btn primary big" id="cpGuardar">Guardar compra</button></div>`
+    :`<p class="muted small">Agrega los productos de la factura o nota. Verás el costo real por pieza, tu margen y el precio sugerido.</p>`}
+  </div>`;
+}
+let cpSel = null;
+function bindDraft(){
+  const d = S.draft; cpSel = null;
+  const sync = () => { d.prov = $('#cpProv').value.trim(); d.fecha = $('#cpFecha').value || S.hoy; d.folio = $('#cpFolio').value.trim(); d.pago = $('#cpPago').value; d.dias = num($('#cpDias').value); saveDraft(); };
+  $('#cpProv').addEventListener('change', () => { sync(); const pv = findProv(d.prov); if (pv && num(pv.dias) && !d.dias){ d.dias = num(pv.dias); saveDraft(); } renderCompras(); });
+  ['#cpFecha','#cpFolio','#cpDias'].forEach(s => $(s).addEventListener('change', sync));
+  $('#cpPago').addEventListener('change', () => { sync(); $('#cpDiasBox').hidden = d.pago !== 'credito'; if (d.pago==='credito' && !d.dias){ d.dias = num(findProv(d.prov)?.dias) || 15; $('#cpDias').value = d.dias; saveDraft(); } });
+  $('#cpSinIva').addEventListener('change', e => { d.sinIva = e.target.checked; saveDraft(); renderCompras(); });
+  $('#dDescartar').onclick = () => { $('#dcBox').innerHTML = `<span class="confirmrow"><span class="small">¿Descartar esta compra?</span><button class="btn danger solid sm" id="dSi">Sí</button><button class="btn sm" id="dNo">No</button></span>`; $('#dNo').onclick = renderCompras; $('#dSi').onclick = () => { S.draft = null; saveDraft(); renderCompras(); }; };
+  const inp = $('#cpProd'), res = $('#cpRes');
+  const pick = p => { if (!p) return; cpSel = p; inp.value = p.nombre; res.innerHTML = '';
+    const last = p.costosProv && Object.entries(p.costosProv).find(([k]) => norm(k) === norm(d.prov)); const por = Math.max(1, num(p.porCaja)||1);
+    $('#cpPor').value = por; $('#cpCostoLbl').textContent = por>1?'Costo por caja':'Costo por pieza';
+    $('#cpCosto').value = last ? r2(last[1].c*por) : P.costoRef(p) ? r2(P.costoRef(p)*por) : '';
+    $('#cpSel').innerHTML = `Hay ${qtyFmt(num(p.existencia),p.unidad)} · costo actual ${money(P.costoRef(p))} · precio ${money(p.precio)}${last?` · la última vez con este proveedor: ${money(last[1].c)} por pieza`:''}`;
+    $('#cpCant').focus(); };
+  const pickById = id => pick(S.prods.get(id));
+  const nuevo = v => { const isCode = /^[0-9A-Za-z\-]{6,}$/.test(v) && /\d/.test(v); prodModal(isCode?{codigo:v, proveedor:d.prov}:{nombre:v, proveedor:d.prov}, np => { if (np) setTimeout(()=>{ renderCompras(); pickById(np.id); }, 30); }); };
+  inp.addEventListener('input', () => { const v = inp.value.trim(); cpSel = null; if (v.length < 2){ res.innerHTML=''; return; } const ex = P.byCode(v); const list = ex ? [ex] : P.search(v, 6);
+    res.innerHTML = `<div class="results">${list.map(p=>`<button data-pid="${esc(p.id)}"><span>${esc(p.nombre)} <span class="muted small">${esc(p.codigo||'')}</span></span><span class="mono small">${money(P.costoRef(p))}</span></button>`).join('')}<button data-nuevo="1"><span><b>+ Producto nuevo:</b> ${esc(v)}</span><span></span></button></div>`; });
+  inp.addEventListener('keydown', e => { if (e.key !== 'Enter') return; e.preventDefault(); const v = inp.value.trim(); if (!v) return; const ex = P.byCode(v); const s = P.search(v,2);
+    if (ex) pick(ex); else if (s.length === 1) pick(s[0]); else if (!s.length) nuevo(v); });
+  res.addEventListener('click', e => { const b = e.target.closest('[data-pid]'); if (b){ pickById(b.dataset.pid); return; } if (e.target.closest('[data-nuevo]')) nuevo(inp.value.trim()); });
+  $('#cpPor').addEventListener('input', () => { $('#cpCostoLbl').textContent = num($('#cpPor').value)>1?'Costo por caja':'Costo por pieza'; });
+  const add = () => {
+    if (!cpSel){ inp.focus(); toast('Elige el producto.'); return; }
+    const cant = num($('#cpCant').value), costo = num($('#cpCosto').value);
+    if (cant <= 0){ $('#cpCant').focus(); return; } if (costo <= 0){ $('#cpCosto').focus(); return; }
+    const l = {p:cpSel.id, n:cpSel.nombre, cant, porCaja:Math.max(1,num($('#cpPor').value)), costo, reg:num($('#cpReg').value), desc:num($('#cpDesc').value), iva: d.sinIva ? num($('#cpIva').value) : 0, precioNuevo: num(cpSel.precio)};
+    if (!l.precioNuevo) l.precioNuevo = sugerido(lineCalc(l, d.sinIva).cr, cpSel.categoria);
+    d.lines.push(l); cpSel = null; saveDraft(); renderCompras(); $('#cpProd').focus();
+  };
+  $('#cpAdd').onclick = add;
+  ['#cpCant','#cpCosto','#cpReg','#cpDesc','#cpPor'].forEach(s => $(s).addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); add(); } }));
+  $$('[data-pn]').forEach(el => el.addEventListener('change', () => { d.lines[+el.dataset.pn].precioNuevo = r2(num(el.value)); saveDraft(); renderCompras(); }));
+  $$('[data-usg]').forEach(b => b.onclick = () => { const l = d.lines[+b.dataset.usg]; const p = S.prods.get(l.p); l.precioNuevo = sugerido(lineCalc(l,d.sinIva).cr, p?.categoria||''); saveDraft(); renderCompras(); });
+  $$('[data-ldel]').forEach(b => b.onclick = () => { d.lines.splice(+b.dataset.ldel,1); saveDraft(); renderCompras(); });
+  const st = $('#cpSugTodo'); if (st) st.onclick = () => { for (const l of d.lines){ const p = S.prods.get(l.p); const cr = lineCalc(l,d.sinIva).cr; const mg = margenDe(num(l.precioNuevo), cr); if (mg === null || mg < margenObj(p?.categoria||'')) l.precioNuevo = sugerido(cr, p?.categoria||''); } saveDraft(); renderCompras(); };
+  const g = $('#cpGuardar'); if (g) g.onclick = guardarCompra;
+}
+function guardarCompra(){
+  const d = S.draft; d.prov = $('#cpProv').value.trim(); d.folio = $('#cpFolio').value.trim(); d.fecha = $('#cpFecha').value || S.hoy;
+  if (!d.prov){ $('#cpProv').focus(); toast('Escribe el proveedor.'); return; }
+  if (!d.lines.length) return;
+  const tot = draftTotals(d);
+  if (d.pago === 'caja' && !turnoAbierto()){ toast('Para pagar con efectivo de la caja, primero ábrela.'); return; }
+  const now = new Date().toISOString();
+  const items = d.lines.map(l => { const c = lineCalc(l, d.sinIva); const p = S.prods.get(l.p); return {p:l.p, n:l.n, cant:l.cant, porCaja:l.porCaja, costo:l.costo, reg:l.reg, desc:l.desc, iva:l.iva, pzas:c.pzas, imp:c.imp, cr:c.cr, precioAnt:num(p?.precio), precio:num(l.precioNuevo), costoAnt:p?P.costoRef(p):0}; });
+  for (const it of items){
+    const p = S.prods.get(it.p); if (!p) continue;
+    const ex = Math.max(0, num(p.existencia));
+    const prom = ex > 0 && num(p.costo) > 0 ? (ex*num(p.costo) + it.pzas*it.cr)/(ex + it.pzas) : it.cr;
+    const costosProv = {...(p.costosProv||{}), [d.prov]: {c:it.cr, f:d.fecha}};
+    const hist = [...(p.hist||[]), {f:d.fecha, prov:d.prov, c:it.cr}].slice(-8);
+    P.save({...p, costo:Math.round(prom*10000)/10000, ultCosto:it.cr, precio: it.precio>0?it.precio:num(p.precio), porCaja:it.porCaja, proveedor:p.proveedor||d.prov, costosProv, hist});
+    P.addStock(it.p, it.pzas);
+  }
+  saveDoc('compras', {id:d.id, fecha:d.fecha, t:now, prov:d.prov, folio:d.folio, pago:d.pago, dias:d.pago==='credito'?num(d.dias):0, vence:d.pago==='credito'?addDays(d.fecha, num(d.dias)):'', pagada:d.pago==='credito'?0:1, sinIva:d.sinIva?1:0, items, sub:tot.sub, iva:tot.iva, total:tot.total});
+  if (d.pago === 'caja') salidaCaja(tot.total, `Compra a ${d.prov}${d.folio?' folio '+d.folio:''}`);
+  if (!findProv(d.prov)) saveDoc('proveedores', {id:safeId(norm(d.prov)).slice(0,60)||('v'+uid()), nombre:d.prov, contacto:'', tel:'', visita:'', dias:d.pago==='credito'?num(d.dias):0, notas:''});
+  const cambios = items.filter(i => i.precio !== i.precioAnt).length;
+  S.draft = null; saveDraft(); toast(`Compra guardada: ${items.length} productos al inventario${cambios?`, ${cambios} precios actualizados`:''}`); renderCompras(); renderAll();
+}
+function compraModal(c){
+  if (!c) return;
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">Compra · ${fechaLarga(c.fecha)}</div><h2>${esc(c.prov)}${c.folio?` <span class="mono muted small">${esc(c.folio)}</span>`:''}</h2></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div class="tablewrap"><table><thead><tr><th>Producto</th><th class="r">Piezas</th><th class="r">Importe</th><th class="r">Costo/pza</th><th class="r">Precio</th><th class="r">Margen</th></tr></thead><tbody>
+      ${c.items.map(i=>{ const mg = margenDe(i.precio, i.cr); const cat = S.prods.get(i.p)?.categoria||''; return `<tr><td>${esc(i.n)}${i.reg?` <span class="chip acc">+${i.reg} regalo</span>`:''}</td><td class="r num">${qtyFmt(i.pzas)}</td><td class="r num">${money(i.imp)}</td><td class="r num">${money(i.cr)}${i.costoAnt&&Math.abs(i.cr-i.costoAnt)>0.005?`<div class="small ${i.cr>i.costoAnt?'up':'down'}">antes ${money(i.costoAnt)}</div>`:''}</td><td class="r num">${money(i.precio)}${i.precio!==i.precioAnt?`<div class="small muted">antes ${money(i.precioAnt)}</div>`:''}</td><td class="r"><span class="mg ${mgClass(mg,cat)}">${pct(mg)}</span></td></tr>`; }).join('')}
+    </tbody></table></div>
+    <div class="spread" style="margin-top:12px"><span class="muted small">${c.pago==='credito'?`Crédito ${c.dias} días · vence ${fechaCorta(c.vence)} · ${c.pagada?'pagada':'pendiente'}`:c.pago==='caja'?'Pagada con efectivo de la caja':'Pagada de contado'}</span>
+      <div class="sum" style="min-width:220px"><span>Subtotal</span><span class="num">${money(c.sub)}</span>${c.iva?`<span>IVA</span><span class="num">${money(c.iva)}</span>`:''}<span class="tot">Total</span><span class="num tot">${money(c.total)}</span></div></div>
+    <div class="modal-f" style="justify-content:space-between"><span id="cdBox"><button class="btn danger" id="cDel">Borrar registro</button></span><button class="btn primary" data-close>Listo</button></div>`, {wide:true});
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  $('#cDel', m).onclick = () => { $('#cdBox', m).innerHTML = `<span class="confirmrow"><span class="small">Se borra el registro y se restan las piezas del inventario.</span><button class="btn danger solid" id="cDelSi">Borrar</button><button class="btn" id="cDelNo">No</button></span>`;
+    $('#cDelNo', m).onclick = () => { closeModal(); compraModal(c); };
+    $('#cDelSi', m).onclick = () => { for (const i of c.items) P.addStock(i.p, -num(i.pzas)); delDoc('compras', c.id); closeModal(); toast('Compra borrada; inventario ajustado'); renderCompras(); renderAll(); }; };
+}
+function provsModal(){
+  const list = [...S.provs.values()].sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">Directorio</div><h2>Proveedores</h2></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div id="pvList">${list.length?`<div class="tablewrap"><table><thead><tr><th>Proveedor</th><th>Contacto</th><th>Pasa</th><th class="r">Crédito</th><th></th></tr></thead><tbody>${list.map(p=>`<tr><td><b>${esc(p.nombre)}</b>${p.notas?`<div class="muted small">${esc(p.notas)}</div>`:''}</td><td>${esc(p.contacto||'')}${p.tel?` <a class="mono small" href="tel:${esc(p.tel)}">${esc(p.tel)}</a>`:''}</td><td>${esc(p.visita||'—')}</td><td class="r">${num(p.dias)?num(p.dias)+' días':'contado'}</td><td class="r"><button class="btn ghost sm" data-pved="${esc(p.id)}">Editar</button></td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">Aún no hay proveedores. Se agregan solos al registrar compras, o aquí abajo.</p>'}</div>
+    <form id="pvForm" class="card stack" style="margin-top:14px;background:var(--surface-2)">
+      <div class="lbl" id="pvTitle">Agregar proveedor</div>
+      <input type="hidden" id="pvId">
+      <div class="fgrid"><label class="field"><span>Nombre</span><input type="text" id="pvNom"></label><label class="field"><span>Vendedor o contacto</span><input type="text" id="pvCon"></label><label class="field"><span>Teléfono</span><input type="text" id="pvTel" inputmode="tel"></label></div>
+      <div class="fgrid"><label class="field"><span>Día que pasa</span><input type="text" id="pvVis" placeholder="Martes y viernes"></label><label class="field"><span>Días de crédito</span><input type="number" id="pvDias" min="0" step="1"></label><label class="field"><span>Notas</span><input type="text" id="pvNotas" placeholder="Pedido mínimo, promociones…"></label></div>
+      <div class="row"><button class="btn primary" type="submit">Guardar proveedor</button></div>
+    </form>
+    <div class="modal-f"><button class="btn" data-close>Cerrar</button></div>`, {wide:true});
+  $$('[data-close]', m).forEach(b => b.onclick = () => { closeModal(); if (S.view==='compras') renderCompras(); });
+  $('#pvList', m).addEventListener('click', e => { const b = e.target.closest('[data-pved]'); if (!b) return; const p = S.provs.get(b.dataset.pved); if (!p) return;
+    $('#pvTitle',m).textContent = 'Editar '+p.nombre; $('#pvId',m).value = p.id; $('#pvNom',m).value = p.nombre; $('#pvCon',m).value = p.contacto||''; $('#pvTel',m).value = p.tel||''; $('#pvVis',m).value = p.visita||''; $('#pvDias',m).value = num(p.dias)||''; $('#pvNotas',m).value = p.notas||''; $('#pvNom',m).focus(); });
+  $('#pvForm', m).addEventListener('submit', e => { e.preventDefault(); const nombre = $('#pvNom',m).value.trim(); if (!nombre){ $('#pvNom',m).focus(); return; }
+    const id = $('#pvId',m).value || (safeId(norm(nombre)).slice(0,60) || 'v'+uid());
+    saveDoc('proveedores', {id, nombre, contacto:$('#pvCon',m).value.trim(), tel:$('#pvTel',m).value.trim(), visita:$('#pvVis',m).value.trim(), dias:num($('#pvDias',m).value), notas:$('#pvNotas',m).value.trim()});
+    toast('Proveedor guardado'); closeModal(); provsModal(); });
+}
+
+/* ================= inventario ================= */
+function renderInventario(){
+  const all = P.all(); const val = r2(all.reduce((a,p)=>a+Math.max(0,num(p.existencia))*num(p.costo),0)); const pot = r2(all.reduce((a,p)=>a+Math.max(0,num(p.existencia))*num(p.precio),0));
+  const low = all.filter(P.low).sort((a,b)=>(a.proveedor||'').localeCompare(b.proveedor||'','es')||a.nombre.localeCompare(b.nombre,'es'));
+  // días de inventario: existencia ÷ venta diaria de los últimos 30 días
+  const desde = addDays(S.hoy, -29); const vend = new Map();
+  for (const t of ticketsDe(desde, S.hoy)){ if (t.x) continue; for (const i of t.items){ if (i.v) continue; vend.set(i.p, (vend.get(i.p)||0) + num(i.q)); } }
+  const costoVend30 = all.reduce((a,p)=>a+(vend.get(p.id)||0)*num(p.costo),0);
+  const diasInv = costoVend30 > 0 ? Math.round(val / (costoVend30/30)) : null;
+  const lentos = all.filter(p => num(p.existencia) > 0 && !(vend.get(p.id) > 0)).sort((a,b)=>num(b.existencia)*num(b.costo)-num(a.existencia)*num(a.costo));
+  const lentosVal = r2(lentos.reduce((a,p)=>a+num(p.existencia)*num(p.costo),0));
+  const d = S.dia || {};
+  const rows = [
+    ...[...S.compras.values()].filter(c => c.fecha === S.hoy).map(c=>({t:c.t, tipo:'Compra', det:`${c.items.length} productos de ${c.prov}`, imp:c.total})),
+    ...(d.ajustes||[]).map(a=>({t:a.t, tipo:'Ajuste', det:`${a.n}: ${r3(a.antes)} → ${r3(a.despues)} (${a.motivo})`, imp:r2(a.dif*a.costo)}))].sort((a,b)=>b.t.localeCompare(a.t));
+  $('#invBox').innerHTML = `
+    <div class="kpis" style="margin-bottom:16px">
+      <div class="kpi"><div class="lbl">Productos</div><div class="v">${all.length}</div></div>
+      <div class="kpi"><div class="lbl">Inventario a costo</div><div class="v">${money(val)}</div><div class="d">Lo que tienes invertido en mercancía</div></div>
+      <div class="kpi"><div class="lbl">A precio de venta</div><div class="v">${money(pot)}</div><div class="d">Si vendes todo ganas ${money(pot-val)}</div></div>
+      <div class="kpi ${diasInv!==null&&diasInv>60?'neg':''}"><div class="lbl">Días de inventario</div><div class="v">${diasInv===null?'—':diasInv}</div><div class="d">${diasInv===null?'Se calcula con 30 días de ventas':'Al ritmo de venta de los últimos 30 días'}</div></div>
+      <div class="kpi ${low.length?'neg':''}"><div class="lbl">Por resurtir</div><div class="v">${low.length}</div><div class="d">En su mínimo o debajo</div></div>
+    </div>
+    <div class="cols">
+      <div class="card stack">
+        <div class="spread"><div><h3>Conteo sorpresa</h3><p class="muted small" style="margin-top:4px">Cuenta 10 productos al azar sin avisar. Si no cuadran, algo se está yendo sin cobrarse.</p></div>${S.conteo?'':'<button class="btn primary" id="btnConteo">Generar conteo</button>'}</div>
+        <div id="conteoBox"></div>
+      </div>
+      <div class="stack">
+        <div class="card stack">
+          <div><h3>Ajuste por conteo o merma</h3><p class="muted small" style="margin-top:4px">Pon la existencia real de un producto.</p></div>
+          <input type="search" id="ajProd" placeholder="Escanea o busca el producto" autocomplete="off" aria-label="Producto a ajustar">
+          <div id="ajRes"></div>
+          <div class="fgrid">
+            <label class="field"><span>Existencia real</span><input type="number" id="ajQ" step="any" inputmode="decimal"></label>
+            <label class="field"><span>Motivo</span><select id="ajMot"><option>Conteo físico</option><option>Merma o caducado</option><option>Dañado</option><option>Consumo propio</option></select></label>
+          </div>
+          <div class="row"><button class="btn primary" id="ajGuardar">Guardar ajuste</button></div>
+        </div>
+        <div class="card stack">
+          <div class="spread"><h3>Por resurtir</h3><button class="btn sm" id="btnPedido">Descargar lista de pedido</button></div>
+          ${!low.length ? `<p class="muted small">Nada por resurtir. Pon el "mínimo" a cada producto para que aparezca aquí cuando se esté acabando.</p>`
+            : `<div class="tablewrap" style="max-height:340px;overflow:auto"><table><thead><tr><th>Producto</th><th>Proveedor</th><th class="r">Hay</th><th class="r">Mínimo</th></tr></thead><tbody>${low.map(p=>`<tr><td>${esc(p.nombre)}</td><td>${esc(p.proveedor||'—')}</td><td class="r"><span class="chip ${num(p.existencia)<=0?'bad':'warn'}">${qtyFmt(num(p.existencia),p.unidad)}</span></td><td class="r num">${num(p.minimo)}</td></tr>`).join('')}</tbody></table></div>`}
+        </div>
+        ${lentos.length && ticketsDe(desde, S.hoy).length ? `<div class="card stack"><div><h3>Sin venta en 30 días</h3><p class="muted small" style="margin-top:4px">${lentos.length} productos con existencia que no se han vendido: ${money(lentosVal)} detenidos a costo. Considera promoción o no volver a pedirlos.</p></div>
+          <div class="tablewrap" style="max-height:260px;overflow:auto"><table><thead><tr><th>Producto</th><th class="r">Hay</th><th class="r">A costo</th></tr></thead><tbody>${lentos.slice(0,40).map(p=>`<tr><td>${esc(p.nombre)}</td><td class="r num">${qtyFmt(num(p.existencia),p.unidad)}</td><td class="r num">${money(num(p.existencia)*num(p.costo))}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
+      </div>
+    </div>
+    <div class="stack" style="margin-top:20px"><div class="spread"><h2>Movimientos de hoy</h2><a class="btn sm" href="#compras">Registrar una compra</a></div>
+      ${rows.length ? `<div class="tablewrap"><table><thead><tr><th>Hora</th><th>Tipo</th><th>Detalle</th><th class="r">Importe a costo</th></tr></thead><tbody>${rows.map(r=>`<tr><td class="mono">${hhmm(r.t)}</td><td>${r.tipo}</td><td>${esc(r.det)}</td><td class="r num">${money(r.imp)}</td></tr>`).join('')}</tbody></table></div>` : `<div class="card empty">Sin compras ni ajustes hoy.</div>`}</div>`;
+  renderConteo();
+  const bc = $('#btnConteo'); if (bc) bc.onclick = () => {
+    const pool = P.all().filter(p => num(p.existencia) > 0);
+    const pick = pool.map(p => ({p, k: Math.random() * (1 + Math.log1p(p.vendidos||0))})).sort((a,b)=>b.k-a.k).slice(0,10).map(x=>x.p);
+    if (!pick.length){ toast('No hay productos con existencia para contar.'); return; }
+    S.conteo = {t:new Date().toISOString(), items:pick.map(p=>({p:p.id, n:p.nombre, u:p.unidad, c:''}))}; ls.set('pos_conteo', S.conteo); renderInventario();
+  };
+  bindPicker('#ajProd', '#ajRes', p => { S.selAj = p.id; $('#ajProd').value = p.nombre; $('#ajQ').value = num(p.existencia); $('#ajQ').focus(); $('#ajQ').select(); });
+  $('#ajGuardar').onclick = () => {
+    const p = S.prods.get(S.selAj); if (!p){ $('#ajProd').focus(); toast('Elige un producto.'); return; }
+    if ($('#ajQ').value === ''){ $('#ajQ').focus(); return; }
+    ajustar(p, r3(num($('#ajQ').value)), $('#ajMot').value); S.selAj = null; toast('Ajuste guardado'); renderInventario();
+  };
+  $('#btnPedido').onclick = () => xlsxDownload(`pedido-${S.hoy}.xlsx`, [['Pedido', low.map(p=>({Proveedor:p.proveedor||'', Producto:p.nombre, Codigo:p.codigo||'', Hay:num(p.existencia), Minimo:num(p.minimo), 'Pedir (sugerido)':Math.max(0, Math.ceil(num(p.minimo)*2-num(p.existencia))), 'Último costo':P.costoRef(p)}))]]);
+}
+function ajustar(p, real, motivo){
+  const antes = num(p.existencia);
+  P.addStock(p.id, r3(real - antes));
+  editDia(d => d.ajustes.push({id:uid(), t:new Date().toISOString(), p:p.id, n:p.nombre, antes, despues:real, dif:r3(real-antes), costo:num(p.costo), motivo}));
+}
+function renderConteo(){
+  const box = $('#conteoBox'); const c = S.conteo; if (!box) return;
+  if (!c){ box.innerHTML = ''; return; }
+  box.innerHTML = `<div class="tablewrap"><table><thead><tr><th>Producto</th><th class="r">Contado</th></tr></thead><tbody>${c.items.map((it,i)=>`<tr><td>${esc(it.n)}</td><td class="r"><input type="number" data-ct="${i}" value="${esc(it.c)}" step="any" min="0" inputmode="decimal" aria-label="Cantidad contada de ${esc(it.n)}"></td></tr>`).join('')}</tbody></table></div>
+    <div class="row"><button class="btn primary" id="ctOk">Comparar con el sistema</button><button class="btn ghost" id="ctNo">Cancelar conteo</button></div><div id="ctRes"></div>`;
+  $$('[data-ct]', box).forEach(el => el.addEventListener('input', () => { c.items[+el.dataset.ct].c = el.value; ls.set('pos_conteo', c); }));
+  $('#ctNo').onclick = () => { S.conteo = null; ls.set('pos_conteo', null); renderInventario(); };
+  $('#ctOk').onclick = () => {
+    const done = c.items.filter(it => it.c !== '');
+    if (!done.length){ toast('Escribe al menos un conteo.'); return; }
+    const res = done.map(it => { const p = S.prods.get(it.p); const sis = num(p?.existencia); const dif = r3(num(it.c) - sis); return {...it, prod:p, sis, dif, val:r2(dif*num(p?.costo))}; });
+    const falt = r2(res.filter(r=>r.dif<0).reduce((a,r)=>a+r.val,0));
+    $('#ctRes').innerHTML = `<div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Producto</th><th class="r">Sistema</th><th class="r">Contado</th><th class="r">Diferencia</th><th class="r">A costo</th></tr></thead><tbody>${res.map(r=>`<tr><td>${esc(r.n)}</td><td class="r num">${qtyFmt(r.sis,r.u)}</td><td class="r num">${qtyFmt(num(r.c),r.u)}</td><td class="r dif ${r.dif<0?'neg':r.dif>0?'pos':''}">${r.dif>0?'+':''}${r3(r.dif)}</td><td class="r num">${money(r.val)}</td></tr>`).join('')}</tbody></table></div>
+      <div class="banner ${falt<0?'bad':''}" style="margin-top:10px"><p>${falt<0?`Faltan productos por <b>${money(-falt)}</b> a costo.`:'Todo cuadra o sobra.'}</p><button class="btn primary" id="ctAplicar">Corregir inventario con lo contado</button></div>`;
+    $('#ctAplicar').onclick = () => { for (const r of res) if (r.prod && r.dif !== 0) ajustar(S.prods.get(r.prod.id), r3(num(r.c)), 'Conteo sorpresa'); S.conteo = null; ls.set('pos_conteo', null); toast('Inventario corregido'); renderInventario(); };
+  };
+}
+function bindPicker(inputSel, resSel, onPick){
+  const inp = $(inputSel), res = $(resSel);
+  const show = list => { res.innerHTML = list.length ? `<div class="results">${list.map(p=>`<button data-pid="${esc(p.id)}"><span>${esc(p.nombre)} <span class="muted small">${esc(p.codigo||'')}</span></span><span class="mono small">${qtyFmt(num(p.existencia),p.unidad)}</span></button>`).join('')}</div>` : ''; };
+  inp.addEventListener('input', () => { const v = inp.value.trim(); if (v.length < 2){ show([]); return; } const ex = P.byCode(v); show(ex ? [ex] : P.search(v, 6)); });
+  inp.addEventListener('keydown', e => { if (e.key !== 'Enter') return; e.preventDefault(); const v = inp.value.trim(); const p = P.byCode(v) || P.search(v,1)[0]; if (p){ onPick(p); res.innerHTML=''; } else if (v) res.innerHTML = `<div class="hint">No encontré "${esc(v)}".</div>`; });
+  res.addEventListener('click', e => { const b = e.target.closest('[data-pid]'); if (b){ const p = S.prods.get(b.dataset.pid); if (p){ onPick(p); res.innerHTML=''; } } });
+}
+
+/* ================= productos ================= */
+function renderProductos(){
+  const cats = P.cats(); const sel = $('#pCat'); const cv = sel.value;
+  sel.innerHTML = `<option value="">Todas las categorías</option>` + cats.map(c=>`<option ${c===cv?'selected':''}>${esc(c)}</option>`).join('');
+  const nEj = P.all().filter(p=>p.ejemplo).length;
+  $('#ejemplosBanner').innerHTML = nEj ? `<div class="banner"><p>Hay <b>${nEj} productos de ejemplo</b> para que pruebes. Bórralos cuando cargues los tuyos.</p><span id="ejBox"><button class="btn" id="btnBorrarEj">Borrar ejemplos</button></span></div>` : '';
+  if (nEj) $('#btnBorrarEj').onclick = () => { $('#ejBox').innerHTML = `<span class="confirmrow"><span class="small">¿Borrar los ${nEj}?</span><button class="btn danger solid" id="ejSi">Sí, borrar</button><button class="btn" id="ejNo">No</button></span>`;
+    $('#ejNo').onclick = renderProductos; $('#ejSi').onclick = () => { for (const p of P.all().filter(p=>p.ejemplo)) P.remove(p.id); toast('Ejemplos borrados'); renderAll(); }; };
+  const q = norm($('#pBuscar').value), cat = $('#pCat').value, f = $('#pFiltro').value;
+  let list = P.all().filter(p => (!cat || p.categoria === cat) && (!q || norm(p.nombre+' '+(p.codigo||'')).includes(q)) && (f!=='bajo' || P.low(p)) && (f!=='sin' || !p.codigo) && (f!=='neg' || num(p.existencia) < 0)
+    && (f!=='margen' || (P.costoRef(p) > 0 && (margenDe(num(p.precio), P.costoRef(p)) ?? 0) < margenObj(p.categoria))));
+  list.sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
+  const total = list.length; list = list.slice(0, 400);
+  if (!S.prods.size){ $('#prodTabla').innerHTML = `<div class="card empty"><strong>Aún no tienes productos</strong>Descarga la plantilla, llénala en Excel y súbela con "Importar Excel". También se crean al registrar compras.<div style="margin-top:10px"><button class="btn" id="btnEjemplos2">Cargar productos de ejemplo</button></div></div>`; $('#btnEjemplos2').onclick = cargarEjemplos; return; }
+  if (!total){ $('#prodTabla').innerHTML = `<div class="card empty">Ningún producto coincide con la búsqueda.</div>`; return; }
+  $('#prodTabla').innerHTML = `<div class="tablewrap"><table><thead><tr><th>Producto</th><th>Código</th><th>Categoría</th><th class="r">Último costo</th><th class="r">Precio</th><th class="r">Margen</th><th class="r">Mayoreo</th><th class="r">Existencia</th><th></th></tr></thead><tbody>
+    ${list.map(p => { const c = P.costoRef(p); const mg = c > 0 ? margenDe(num(p.precio), c) : null; const ex = num(p.existencia);
+      return `<tr><td style="min-width:180px"><b>${esc(p.nombre)}</b>${p.fav?' <span class="chip acc">favorito</span>':''}${p.ejemplo?' <span class="chip">ejemplo</span>':''}</td><td class="mono small">${esc(p.codigo||'—')}</td><td>${esc(p.categoria||'—')}</td>
+      <td class="r num">${money(c)}</td><td class="r num">${money(p.precio)}${p.unidad==='kg'?'<span class="muted">/kg</span>':''}</td><td class="r"><span class="mg ${mgClass(mg,p.categoria)}">${pct(mg)}</span></td>
+      <td class="r num">${num(p.precioMay)>0?money(p.precioMay)+(num(p.minMay)>0?` <span class="muted small">≥${num(p.minMay)}</span>`:''):'—'}</td>
+      <td class="r"><span class="chip ${ex<0?'bad':P.low(p)?'warn':''}">${qtyFmt(ex,p.unidad)}</span></td><td class="r"><button class="btn ghost sm" data-edit="${esc(p.id)}">Editar</button></td></tr>`; }).join('')}
+    </tbody></table></div>${total>400?`<p class="muted small">Se muestran 400 de ${total}. Usa la búsqueda para encontrar los demás.</p>`:''}`;
+}
+['#pBuscar','#pCat','#pFiltro'].forEach(s => $(s).addEventListener('input', renderProductos));
+$('#prodTabla').addEventListener('click', e => { const b = e.target.closest('[data-edit]'); if (b){ const p = S.prods.get(b.dataset.edit); if (p) prodModal(p); } });
+$('#btnNuevoProd').onclick = () => prodModal({});
+
+/* ================= Excel y descargas ================= */
+function download(filename, data){
+  try {
+    const blob = data instanceof Blob ? data : new Blob([data], {type:'application/octet-stream'});
+    const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  } catch { toast('No se pudo descargar el archivo.'); }
+}
+function xlsxDownload(filename, sheets){
+  if (!window.XLSX){ toast('No cargó el módulo de Excel.'); return; }
+  const wb = XLSX.utils.book_new();
+  for (const [name, rows] of sheets) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows.length?rows:[{}]), name.slice(0,31));
+  const buf = XLSX.write(wb, {bookType:'xlsx', type:'array'});
+  download(filename, new Blob([buf], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+}
+const prodRow = p => ({Codigo:p.codigo||'', Nombre:p.nombre, Categoria:p.categoria||'', Unidad:p.unidad==='kg'?'kg':'pieza', Costo:P.costoRef(p), Precio:num(p.precio), 'Precio mayoreo':num(p.precioMay)||'', 'Mayoreo desde':num(p.minMay)||'', Existencia:num(p.existencia), Minimo:num(p.minimo)||'', Proveedor:p.proveedor||'', Favorito:p.fav?'Sí':''});
+$('#btnPlantilla').onclick = () => xlsxDownload('plantilla-productos.xlsx', [['Productos', [
+  {Codigo:'7501055300075', Nombre:'Refresco cola 600 ml', Categoria:'Bebidas', Unidad:'pieza', Costo:13.5, Precio:18, 'Precio mayoreo':16.5, 'Mayoreo desde':12, Existencia:24, Minimo:12, Proveedor:'Embotelladora', Favorito:'Sí'},
+  {Codigo:'', Nombre:'Frijol negro a granel', Categoria:'Abarrotes', Unidad:'kg', Costo:24, Precio:32, 'Precio mayoreo':'', 'Mayoreo desde':'', Existencia:25, Minimo:5, Proveedor:'Central de abasto', Favorito:''}]]]);
+$('#btnExportCat').onclick = () => xlsxDownload(`catalogo-${S.hoy}.xlsx`, [['Productos', P.all().sort((a,b)=>a.nombre.localeCompare(b.nombre,'es')).map(prodRow)]]);
+$('#fileImport').addEventListener('change', async e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  if (!window.XLSX){ toast('No cargó el módulo de Excel.'); return; }
+  try { const wb = XLSX.read(await f.arrayBuffer(), {type:'array'}); importPreview(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {defval:''})); }
+  catch { toast('No pude leer ese archivo. Guárdalo como .xlsx o .csv.'); }
+});
+function mapRow(r){
+  const g = {}; for (const [k,v] of Object.entries(r)) g[norm(k).replace(/[^a-z ]/g,'').trim()] = v;
+  const pick = (...ks) => { for (const k of ks) if (g[k] !== undefined && g[k] !== '') return g[k]; return ''; };
+  const un = norm(pick('unidad','unidad de venta','se vende por'));
+  return { codigo:String(pick('codigo','codigo de barras','clave','sku','barcode')).trim(), nombre:String(pick('nombre','descripcion','producto','descripcion del producto')).trim(),
+    categoria:String(pick('categoria','departamento','departamentocategoria','linea')).trim(), unidad: /kg|kilo|granel/.test(un)?'kg':'pza',
+    costo:num(pick('costo','precio compra','costo unitario','ultimo costo')), precio:num(pick('precio','precio venta','precio de venta','precio menudeo','precio publico')),
+    precioMay:num(pick('precio mayoreo','mayoreo','precio de mayoreo')), minMay:num(pick('mayoreo desde','minimo mayoreo','a partir de')),
+    existencia:pick('existencia','stock','inventario','cantidad'), minimo:num(pick('minimo','stock minimo','minimo para resurtir')), proveedor:String(pick('proveedor')).trim(),
+    fav: /^(si|sí|x|1|true)$/i.test(String(pick('favorito','fav')).trim()) };
+}
+function importPreview(rows){
+  const items = rows.map(mapRow).filter(r => r.nombre);
+  const nuevos = [], act = [], malos = [];
+  for (const r of items){ if (r.precio <= 0){ malos.push(r); continue; } const ex = r.codigo ? P.byCode(r.codigo) : P.all().find(p => !p.codigo && norm(p.nombre) === norm(r.nombre)); (ex ? act : nuevos).push({r, ex}); }
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">Importar productos</div><h2>${items.length} productos en el archivo</h2></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div class="sum"><span>Nuevos</span><span class="num">${nuevos.length}</span><span>Ya existen y se actualizarán</span><span class="num">${act.length}</span><span>Sin precio (se omiten)</span><span class="num">${malos.length}</span></div>
+    <label class="switch" style="margin-top:12px"><input type="checkbox" id="impExist" checked> Usar la existencia del archivo en los que ya existen</label>
+    ${items.length?`<div class="tablewrap" style="margin-top:12px;max-height:280px;overflow:auto"><table><thead><tr><th>Nombre</th><th>Código</th><th class="r">Costo</th><th class="r">Precio</th><th class="r">Exist.</th></tr></thead><tbody>${items.slice(0,60).map(r=>`<tr><td>${esc(r.nombre)}</td><td class="mono small">${esc(r.codigo||'—')}</td><td class="r num">${money(r.costo)}</td><td class="r num">${money(r.precio)}</td><td class="r num">${esc(r.existencia===''?'—':r.existencia)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">No encontré columnas reconocibles. Usa la plantilla.</p>'}
+    <div class="modal-f"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="impOk" ${nuevos.length+act.length?'':'disabled'}>Importar ${nuevos.length+act.length}</button></div>`, {wide:true});
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  $('#impOk', m).onclick = () => {
+    const useEx = $('#impExist', m).checked; const now = new Date().toISOString();
+    for (const {r, ex} of [...nuevos, ...act]){
+      const base = ex ? {...ex} : {id: r.codigo && !S.prods.has(safeId(r.codigo)) ? safeId(r.codigo) : 'p'+uid(), fav:false};
+      const np = {...base, codigo:r.codigo||base.codigo||'', nombre:r.nombre, categoria:r.categoria||base.categoria||'', unidad:r.unidad, costo:r.costo||num(base.costo), ultCosto:r.costo||P.costoRef(base), precio:r.precio, precioMay:r.precioMay, minMay:r.minMay, minimo:r.minimo, proveedor:r.proveedor||base.proveedor||'', fav: r.fav || !!base.fav, actualizado:now};
+      delete np.ejemplo;
+      const exAnt = ex ? num(ex.existencia) : 0;
+      P.save(np);
+      if ((!ex || useEx) && r.existencia !== '') P.addStock(np.id, r3(num(r.existencia) - exAnt));
+    }
+    closeModal(); toast(`${nuevos.length+act.length} productos importados.`); renderAll();
+  };
+}
+
+/* ================= gastos ================= */
+const CATS_GASTO = ['Renta','Luz','Agua','Gas','Sueldos','Internet y teléfono','Bolsas y desechables','Limpieza del local','Mantenimiento','Impuestos y trámites','Transporte y gasolina','Otros'];
+function renderGastos(){
+  const mes = S.hoy.slice(0,7); const all = [...S.gastos.values()].sort((a,b)=>((b.fecha||'')+(b.t||'')).localeCompare((a.fecha||'')+(a.t||'')));
+  const delMes = all.filter(g => (g.fecha||'').startsWith(mes)); const totMes = r2(delMes.reduce((a,g)=>a+num(g.monto),0));
+  const porCat = new Map(); for (const g of delMes) porCat.set(g.cat, (porCat.get(g.cat)||0) + num(g.monto));
+  const cats = [...porCat].sort((a,b)=>b[1]-a[1]); const maxC = cats[0]?.[1] || 1;
+  $('#gastosBox').innerHTML = `
+    <h2 style="margin-bottom:12px">Gastos de la tienda</h2>
+    <div class="cols">
+      <div class="card stack">
+        <h3>Registrar gasto</h3>
+        <div class="fgrid">
+          <label class="field"><span>Fecha</span><input type="date" id="gFecha" value="${S.hoy}"></label>
+          <label class="field"><span>Tipo</span><select id="gCat">${CATS_GASTO.map(c=>`<option>${c}</option>`).join('')}</select></label>
+          <label class="field"><span>Monto</span><input type="number" id="gMonto" min="0" step="any" inputmode="decimal"></label>
+        </div>
+        <label class="field"><span>Concepto</span><input type="text" id="gConc" placeholder="Recibo de luz del bimestre"></label>
+        <label class="switch"><input type="checkbox" id="gCaja"> Lo pagué con efectivo de la caja</label>
+        <div class="row"><button class="btn primary" id="gOk">Guardar gasto</button></div>
+      </div>
+      <div class="card stack">
+        <div class="spread"><h3>Este mes</h3><span class="mono" style="font-weight:600">${money(totMes)}</span></div>
+        ${cats.length?`<div class="bars-h">${cats.map(([c,v])=>`<div class="barrow"><span>${esc(c)}</span><span class="mono" style="text-align:right">${money(v)}</span><span class="track"><i style="width:${(v/maxC*100).toFixed(1)}%"></i></span></div>`).join('')}</div>`:'<p class="muted small">Sin gastos este mes. Registra renta, luz, sueldos… así el reporte te da tu ganancia real.</p>'}
+      </div>
+    </div>
+    <div class="stack" style="margin-top:20px"><h3>Últimos gastos</h3>
+      ${all.length?`<div class="tablewrap"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Concepto</th><th class="r">Monto</th><th></th></tr></thead><tbody>${all.slice(0,60).map(g=>`<tr><td>${fechaCorta(g.fecha)}</td><td>${esc(g.cat)}</td><td>${esc(g.concepto||'')}${g.caja?' <span class="chip">de caja</span>':''}</td><td class="r num">${money(g.monto)}</td><td class="r"><span data-gbox="${g.id}"><button class="btn ghost sm" data-gdel="${g.id}">Borrar</button></span></td></tr>`).join('')}</tbody></table></div>`:'<div class="card empty">Aún no hay gastos registrados.</div>'}
+    </div>`;
+  $('#gOk').onclick = () => {
+    const monto = r2(num($('#gMonto').value)); if (monto <= 0){ $('#gMonto').focus(); return; }
+    const caja = $('#gCaja').checked; const cat = $('#gCat').value; const concepto = $('#gConc').value.trim();
+    if (caja && !salidaCaja(monto, `${cat}${concepto?': '+concepto:''}`)){ toast('Para pagar con efectivo de la caja, primero ábrela.'); return; }
+    saveDoc('gastos', {id:uid(), fecha:$('#gFecha').value || S.hoy, t:new Date().toISOString(), cat, concepto, monto, caja:caja?1:0});
+    toast('Gasto guardado'); renderGastos();
+  };
+}
+$('#gastosBox').addEventListener('click', e => {
+  const b = e.target.closest('[data-gdel]'); if (b){ const id = b.dataset.gdel; $(`[data-gbox="${id}"]`).innerHTML = `<span class="confirmrow"><button class="btn danger solid sm" data-gsi="${id}">Borrar</button><button class="btn sm" data-gno>No</button></span>`; return; }
+  if (e.target.closest('[data-gno]')){ renderGastos(); return; }
+  const s = e.target.closest('[data-gsi]'); if (s){ delDoc('gastos', s.dataset.gsi); toast('Gasto borrado'); renderGastos(); }
+});
+
+/* ================= reportes ================= */
+function rangoFechas(r){
+  const d = new Date(); const t = ymd(d);
+  if (r==='hoy') return [t,t];
+  if (r==='ayer'){ const s = addDays(t,-1); return [s,s]; }
+  if (r==='7') return [addDays(t,-6), t];
+  if (r==='mes') return [ymd(new Date(d.getFullYear(), d.getMonth(), 1)), t];
+  if (r==='mesant') return [ymd(new Date(d.getFullYear(), d.getMonth()-1, 1)), ymd(new Date(d.getFullYear(), d.getMonth(), 0))];
+  const a = $('#rDesde').value || t, b = $('#rHasta').value || t; return a <= b ? [a,b] : [b,a];
+}
+$('#rangoSeg').addEventListener('click', e => { const b = e.target.closest('[data-r]'); if (!b) return; S.rango = b.dataset.r; $('#customRange').hidden = S.rango !== 'custom'; if (S.rango==='custom' && !$('#rDesde').value){ $('#rDesde').value = S.hoy; $('#rHasta').value = S.hoy; } loadReporte(); });
+$('#rAplicar').onclick = loadReporte;
+function loadReporte(){
+  $$('#rangoSeg button').forEach(b => b.setAttribute('aria-pressed', b.dataset.r === S.rango));
+  const [a,b] = rangoFechas(S.rango);
+  const inR = f => f >= a && f <= b;
+  S.repCache = {a, b, tickets:ticketsDe(a,b), dias:[...M('dias').values()].filter(d => inR(d.fecha)), compras:[...S.compras.values()].filter(c => inR(c.fecha)), gastos:[...S.gastos.values()].filter(g => inR(g.fecha))};
+  renderReporte();
+}
+function chartBars(data, {h=200, label=d=>d.k}={}){
+  if (!data.length) return '';
+  const W_ = Math.max(320, data.length*36), padL = 56, padB = 26, padT = 10, iw = W_-padL-8, ih = h-padB-padT;
+  const max = Math.max(...data.map(d=>d.v), 1); const step = Math.pow(10, Math.floor(Math.log10(max))); const nice = Math.ceil(max/step)*step;
+  const y = v => padT + ih - (v/nice)*ih; const bw = iw/data.length; const every = Math.ceil(data.length/14);
+  return `<div style="overflow-x:auto"><svg class="chart" viewBox="0 0 ${W_} ${h}" style="min-width:${Math.min(W_,600)}px" role="img" aria-label="Gráfica de ventas">
+    ${[0, nice/2, nice].map(t=>`<line class="grid" x1="${padL}" x2="${W_-8}" y1="${y(t)}" y2="${y(t)}"/><text x="${padL-6}" y="${y(t)+4}" text-anchor="end">${t>=1000?'$'+(t/1000).toLocaleString('es-MX',{maximumFractionDigits:1})+'k':'$'+Math.round(t)}</text>`).join('')}
+    ${data.map((d,i)=>`<rect class="bar" x="${padL+i*bw+bw*0.15}" y="${y(d.v)}" width="${bw*0.7}" height="${Math.max(0, padT+ih-y(d.v))}" rx="3"><title>${esc(label(d))}: ${money(d.v)}</title></rect>${i%every===0?`<text x="${padL+i*bw+bw/2}" y="${h-8}" text-anchor="middle">${esc(label(d))}</text>`:''}`).join('')}
+  </svg></div>`;
+}
+function renderReporte(){
+  const c = S.repCache; if (!c) return;
+  const {a, b} = c; const ok = c.tickets.filter(t=>!t.x), can = c.tickets.length - ok.length;
+  const total = r2(ok.reduce((s,t)=>s+t.total,0)), costo = r2(ok.reduce((s,t)=>s+t.costo,0)), util = r2(total-costo);
+  const by = m => r2(ok.filter(t=>t.pago===m).reduce((s,t)=>s+t.total,0));
+  const gastos = r2(c.gastos.reduce((s,g)=>s+num(g.monto),0));
+  const mermas = r2(c.dias.flatMap(d=>d.ajustes||[]).filter(x=>x.dif<0).reduce((s,x)=>s+(-x.dif*x.costo),0));
+  const neta = r2(util - gastos - mermas);
+  const comprado = r2(c.compras.reduce((s,k)=>s+num(k.total),0));
+  const varios = r2(ok.flatMap(t=>t.items).filter(i=>i.v).reduce((s,i)=>s+i.imp,0));
+  const titulo = a===b ? fechaLarga(a) : `${fechaCorta(a)} – ${fechaCorta(b)}`;
+  // comparativo contra el periodo anterior de la misma duración
+  const nd = Math.round((parseYmd(b)-parseYmd(a))/864e5)+1; const pa = addDays(a,-nd), pb = addDays(a,-1);
+  const prevTot = r2(ticketsDe(pa,pb).filter(t=>!t.x).reduce((s,t)=>s+t.total,0));
+  const vsPrev = prevTot > 0 ? (total-prevTot)/prevTot : null;
+  let chart;
+  if (a === b){
+    const hrs = new Map(); for (const t of ok){ const h = new Date(t.t).getHours(); hrs.set(h, (hrs.get(h)||0)+t.total); }
+    const hs = [...hrs.keys()]; const lo = hs.length?Math.min(...hs):8, hi = hs.length?Math.max(...hs):20;
+    const data = []; for (let h=lo; h<=hi; h++) data.push({k:h, v:r2(hrs.get(h)||0)});
+    chart = ok.length ? `<h3 style="margin-bottom:8px">Ventas por hora</h3>${chartBars(data,{label:d=>pad(d.k)+'h'})}` : '';
+  } else {
+    const days = new Map(); for (let s = a; s <= b; s = addDays(s,1)) days.set(s, 0);
+    for (const t of ok) days.set(t.fecha, (days.get(t.fecha)||0)+t.total);
+    chart = `<h3 style="margin-bottom:8px">Ventas por día</h3>${chartBars([...days].map(([k,v])=>({k, v:r2(v)})), {label:d=>fechaCorta(d.k)})}`;
+  }
+  const prod = new Map();
+  for (const t of ok) for (const i of t.items){ const key = i.p+(i.v?i.n:''); const e = prod.get(key) || {n:i.n, u:i.u, q:0, v:0, g:0}; e.q += i.q; e.v += i.imp; e.g += i.imp - i.q*i.co; prod.set(key, e); }
+  const top = [...prod.values()].sort((x,y)=>y.v-x.v).slice(0,15); const topMax = top[0]?.v || 1;
+  const cortes = c.dias.flatMap(d => (d.cortes||[]).map(k => ({...k, fecha:d.fecha}))).sort((x,y)=>(x.fecha+x.inicio).localeCompare(y.fecha+y.inicio));
+  const provT = new Map(); for (const k of c.compras) provT.set(k.prov, (provT.get(k.prov)||0)+num(k.total));
+  const gCat = new Map(); for (const g of c.gastos) gCat.set(g.cat, (gCat.get(g.cat)||0)+num(g.monto));
+  $('#rep').innerHTML = `
+    <h2 style="margin-bottom:12px;text-transform:capitalize">${esc(titulo)}</h2>
+    <div class="kpis">
+      <div class="kpi hl"><div class="lbl">Ventas</div><div class="v">${money(total)}</div><div class="d">${ok.length} ventas${can?` · ${can} canceladas`:''}${vsPrev!==null?` · ${vsPrev>=0?'▲':'▼'} ${Math.abs(Math.round(vsPrev*100))}% vs periodo anterior`:''}</div></div>
+      <div class="kpi"><div class="lbl">Ganancia bruta</div><div class="v">${money(util)}</div><div class="d">${total?Math.round(util/total*100):0}% de lo vendido</div></div>
+      <div class="kpi"><div class="lbl">Gastos y mermas</div><div class="v">${money(gastos+mermas)}</div><div class="d">gastos ${money(gastos)} · mermas ${money(mermas)}</div></div>
+      <div class="kpi ${neta<0?'neg':''}"><div class="lbl">Ganancia neta</div><div class="v">${money(neta)}</div><div class="d">lo que te queda de verdad</div></div>
+      <div class="kpi"><div class="lbl">Venta promedio</div><div class="v">${money(ok.length?total/ok.length:0)}</div><div class="d">por cliente</div></div>
+      <div class="kpi"><div class="lbl">Compras a proveedores</div><div class="v">${money(comprado)}</div><div class="d">${c.compras.length} compras</div></div>
+    </div>
+    ${!c.tickets.length ? `<div class="card empty" style="margin-top:16px"><strong>Sin ventas en este periodo</strong>Cuando se cobre, aquí verás ventas, ganancia y lo más vendido.</div>` : `
+    <div class="card" style="margin-top:16px">${chart}</div>
+    <div class="cols" style="margin-top:16px">
+      <div class="card stack"><h3>Lo más vendido</h3><div class="bars-h">${top.map(p=>`<div class="barrow"><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.n)} <span class="muted small">· ${qtyFmt(p.q,p.u)}</span></span><span class="mono" style="text-align:right">${money(p.v)}</span><span class="track"><i style="width:${(p.v/topMax*100).toFixed(1)}%"></i></span></div>`).join('')}</div></div>
+      <div class="card stack"><h3>Lo que más te deja</h3><div class="tablewrap"><table><thead><tr><th>Producto</th><th class="r">Ganancia</th><th class="r">Margen</th></tr></thead><tbody>${[...prod.values()].sort((x,y)=>y.g-x.g).slice(0,10).map(p=>`<tr><td>${esc(p.n)}</td><td class="r num">${money(p.g)}</td><td class="r num">${p.v?Math.round(p.g/p.v*100):0}%</td></tr>`).join('')}</tbody></table></div>
+        <div class="sum small"><span>Efectivo</span><span class="num">${money(by('efectivo'))}</span><span>Tarjeta</span><span class="num">${money(by('tarjeta'))}</span><span>Transferencia</span><span class="num">${money(by('transferencia'))}</span>${varios?`<span>Vendido como "Varios" (sin registrar)</span><span class="num" style="color:var(--warn)">${money(varios)}</span>`:''}</div></div>
+    </div>`}
+    <div class="cols" style="margin-top:16px">
+      <div class="card stack"><h3>Compras por proveedor</h3>${provT.size?`<div class="sum">${[...provT].sort((x,y)=>y[1]-x[1]).map(([k,v])=>`<span>${esc(k)}</span><span class="num">${money(v)}</span>`).join('')}</div>`:'<p class="muted small">Sin compras en este periodo.</p>'}</div>
+      <div class="card stack"><h3>Gastos por tipo</h3>${gCat.size?`<div class="sum">${[...gCat].sort((x,y)=>y[1]-x[1]).map(([k,v])=>`<span>${esc(k)}</span><span class="num">${money(v)}</span>`).join('')}</div>`:'<p class="muted small">Sin gastos en este periodo.</p>'}</div>
+    </div>
+    <div class="stack" style="margin-top:16px"><h3>Cortes de caja</h3>${cortes.length?`<div class="tablewrap"><table><thead><tr><th>Fecha</th><th>Turno</th><th>Horario</th><th class="r">Vendido</th><th class="r">Debía haber</th><th class="r">Contado</th><th class="r">Diferencia</th><th>Nota</th></tr></thead><tbody>${cortes.map(k=>`<tr><td>${fechaCorta(k.fecha)}</td><td>${k.tu}${k.ciego?' <span class="chip">ciego</span>':''}</td><td class="mono">${hhmm(k.inicio)}–${hhmm(k.fin)}</td><td class="r num">${money(k.total)}</td><td class="r num">${money(k.esperado)}</td><td class="r num">${money(k.contado)}</td><td class="r dif ${k.dif<0?'neg':k.dif>0?'pos':''}">${k.dif>0?'+':''}${money(k.dif)}</td><td class="small">${esc(k.nota||'')}</td></tr>`).join('')}</tbody></table></div>`:`<div class="card empty">Sin cortes en este periodo.</div>`}</div>`;
+}
+function renderVivo(){
+  const ok = todayTickets().filter(t=>!t.x); const tu = turnoAbierto(); const total = r2(ok.reduce((s,t)=>s+t.total,0)); const util = r2(ok.reduce((s,t)=>s+t.total-t.costo,0));
+  const last = ok[ok.length-1]; const r = tu ? resumenTurno(tu) : null; const low = P.all().filter(P.low).length;
+  $('#vivoLbl').textContent = last ? `Última venta a las ${hhmm(last.t)}` : 'Sin ventas todavía';
+  $('#vivo').innerHTML = `
+    <div class="kpi hl"><div class="lbl">Vendido hoy</div><div class="v">${money(total)}</div><div class="d">${ok.length} ventas</div></div>
+    <div class="kpi"><div class="lbl">Ganancia hoy</div><div class="v">${money(util)}</div></div>
+    <div class="kpi"><div class="lbl">Efectivo en caja</div><div class="v">${r?money(r.esperado):'—'}</div><div class="d">${r?`Turno ${tu.num} abierto desde ${hhmm(tu.inicio)}`:'Caja cerrada'}</div></div>
+    <div class="kpi"><div class="lbl">Por resurtir</div><div class="v">${low}</div><div class="d">productos en su mínimo</div></div>`;
+}
+$('#btnExportVentas').onclick = () => {
+  const c = S.repCache; if (!c){ toast('Primero carga un periodo.'); return; }
+  const det = [], vts = [];
+  for (const t of c.tickets.slice().sort((x,y)=>x.t.localeCompare(y.t))){
+    vts.push({Fecha:t.fecha, Hora:hhmm(t.t), Folio:t.f, Turno:t.tu, Pago:t.pago, Total:t.total, Costo:t.costo, Ganancia:r2(t.total-t.costo), Estado:t.x?'Cancelada':'OK'});
+    for (const i of t.items) det.push({Fecha:t.fecha, Hora:hhmm(t.t), Folio:t.f, Producto:i.n, Codigo:i.c, Cantidad:i.q, Unidad:i.u, Precio:i.pr, Importe:i.imp, Costo:r2(i.q*i.co), Mayoreo:i.m?'Sí':'', Estado:t.x?'Cancelada':'OK'});
+  }
+  const cortes = c.dias.flatMap(d => (d.cortes||[]).map(k => ({Fecha:d.fecha, Turno:k.tu, Inicio:hhmm(k.inicio), Fin:hhmm(k.fin), Fondo:k.fondo, Efectivo:k.ef, Tarjeta:k.ta, Transferencia:k.tr, Entradas:k.ent, Salidas:k.sal, 'Debía haber':k.esperado, Contado:k.contado, Diferencia:k.dif, Nota:k.nota||''})));
+  const compras = c.compras.flatMap(k => k.items.map(i => ({Fecha:k.fecha, Proveedor:k.prov, Folio:k.folio||'', Producto:i.n, Piezas:i.pzas, Importe:i.imp, 'Costo por pieza':i.cr, 'Precio de venta':i.precio, Margen:i.precio?Math.round((i.precio-i.cr)/i.precio*100)+'%':'', Pago:k.pago})));
+  const gastos = c.gastos.map(g => ({Fecha:g.fecha, Tipo:g.cat, Concepto:g.concepto||'', Monto:num(g.monto)}));
+  xlsxDownload(`reporte-${c.a}_a_${c.b}.xlsx`, [['Ventas', vts], ['Detalle de ventas', det], ['Compras', compras], ['Gastos', gastos], ['Cortes', cortes]]);
+};
+
+/* ================= ajustes ================= */
+function syncCard(){
+  const st = Sync.state, c = Sync.cfg();
+  if (st === 'off') return `
+    <div class="card stack">
+      <h3>Ver la tienda desde otros equipos</h3>
+      <p class="muted small">Ahora todo se guarda solo en <b>este equipo</b>. Para ver ventas e inventario desde tu Mac o tu celular, conecta una cuenta gratuita de Supabase (una sola vez). La guía paso a paso está en el archivo <b>GUIA.md</b>.</p>
+      <label class="field"><span>Project URL</span><input type="text" id="sbUrl" placeholder="https://xxxxx.supabase.co" autocomplete="off" spellcheck="false"></label>
+      <label class="field"><span>Publishable key (o anon key)</span><input type="text" id="sbKey" placeholder="sb_publishable_… o eyJ…" autocomplete="off" spellcheck="false"></label>
+      <div class="row"><button class="btn primary" id="sbConectar">Conectar</button></div>
+    </div>`;
+  if (st === 'login') return `
+    <div class="card stack">
+      <h3>Entrar a la cuenta de la tienda</h3>
+      ${Sync.err?`<div class="banner warn"><p>${esc(Sync.err)}</p></div>`:''}
+      <p class="muted small">Usa el mismo correo y contraseña en todos los equipos de la tienda. La primera vez, elige "Crear cuenta de la tienda".</p>
+      <label class="field"><span>Correo</span><input type="email" id="sbMail" autocomplete="username"></label>
+      <label class="field"><span>Contraseña</span><input type="password" id="sbPass" autocomplete="current-password"></label>
+      <div class="small" id="sbErr" style="color:var(--bad)"></div>
+      <div class="row"><button class="btn primary" id="sbEntrar">Entrar</button><button class="btn" id="sbCrear">Crear cuenta de la tienda</button><button class="btn ghost sm" id="sbQuitar">Usar otra conexión</button></div>
+    </div>`;
+  return `
+    <div class="card stack">
+      <h3>Sincronización entre equipos</h3>
+      ${st==='error'?`<div class="banner bad"><p>${esc(Sync.err)}</p></div>`:''}
+      ${st==='offline'?`<div class="banner warn"><p>Sin internet. Todo se sigue guardando en este equipo y se subirá al volver.</p></div>`:''}
+      <div class="sum small"><span>Cuenta</span><span>${esc(Sync.session?.user?.email||'')}</span><span>Última sincronización</span><span>${Sync.lastOk?Sync.lastOk.toLocaleTimeString('es-MX'):'—'}</span><span>Cambios por subir</span><span class="num">${Sync.pending()}</span></div>
+      <div class="stack" style="gap:6px"><div class="lbl">Enlace para conectar otro equipo</div><p class="muted small">Ábrelo en tu Mac o celular (mándatelo por WhatsApp) y entra con el mismo correo y contraseña.</p><div class="codebox" id="sbLink">${esc(Sync.linkFor())}</div></div>
+      <div class="row"><button class="btn" id="sbCopiar">Copiar enlace</button><button class="btn" id="sbAhora">Sincronizar ahora</button><span id="sbOutBox"><button class="btn ghost" id="sbSalir">Cerrar sesión</button></span></div>
+    </div>`;
+}
+function bindSync(){
+  const con = $('#sbConectar'); if (con) con.onclick = async () => {
+    const url = $('#sbUrl').value.trim().replace(/\/+$/,''), key = $('#sbKey').value.trim();
+    if (!/^https:\/\/[^\s]+$/.test(url)){ toast('Pega la Project URL completa (empieza con https://).'); return; }
+    if (key.length < 20){ toast('Pega la llave completa.'); return; }
+    Sync.setCfg({url, key}); await Sync.init(); renderAjustes();
+  };
+  const en = $('#sbEntrar'), cr = $('#sbCrear');
+  const go = async fn => { const mail = $('#sbMail').value.trim(), pass = $('#sbPass').value; if (!mail || pass.length < 6){ $('#sbErr').textContent = 'Escribe tu correo y una contraseña de al menos 6 caracteres.'; return; }
+    $('#sbErr').textContent = 'Conectando…';
+    try { const r = await fn(mail, pass); if (r === 'confirmar'){ $('#sbErr').textContent = 'Te llegó un correo para confirmar la cuenta. Ábrelo y después regresa a "Entrar".'; return; } toast('Conectado. Sincronizando…'); renderAjustes(); }
+    catch (e){ const m = String(e && e.message || e); $('#sbErr').textContent = /Invalid login/i.test(m) ? 'Correo o contraseña incorrectos.' : /already registered/i.test(m) ? 'Ese correo ya tiene cuenta: usa "Entrar".' : /confirm/i.test(m) ? 'Falta confirmar el correo: revisa tu bandeja.' : /fetch/i.test(m) ? 'No hay conexión con Supabase. Revisa internet y la URL.' : m; } };
+  if (en) en.onclick = () => go((a,b) => Sync.signIn(a,b));
+  if (cr) cr.onclick = () => go((a,b) => Sync.signUp(a,b));
+  const q = $('#sbQuitar'); if (q) q.onclick = () => { Sync.disconnect(); renderAjustes(); };
+  const cp = $('#sbCopiar'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(Sync.linkFor()); toast('Enlace copiado'); } catch { toast('Selecciona el enlace y cópialo.'); } };
+  const ah = $('#sbAhora'); if (ah) ah.onclick = async () => { await Sync.cycle(); renderAjustes(); };
+  const sl = $('#sbSalir'); if (sl) sl.onclick = () => {
+    $('#sbOutBox').innerHTML = `<span class="confirmrow"><button class="btn sm" id="sbSalir1">Cerrar sesión</button><button class="btn danger sm" id="sbSalir2">Cerrar y borrar datos de este equipo</button><button class="btn ghost sm" id="sbSalirNo">No</button></span>`;
+    $('#sbSalirNo').onclick = renderAjustes;
+    $('#sbSalir1').onclick = async () => { await Sync.signOut(); renderAjustes(); };
+    $('#sbSalir2').onclick = async () => { if (Sync.pending()){ toast(`Aún hay ${Sync.pending()} cambios sin subir. Espera a que se suban.`); return; } await Sync.signOut(); await Store.wipe(); location.reload(); };
+  };
+}
+function renderAjustes(){
+  const cats = P.cats();
+  $('#ajustesBox').innerHTML = `
+    <div class="cols">
+      ${syncCard()}
+      <div class="card stack">
+        <h3>Datos de la tienda</h3>
+        <label class="field"><span>Nombre de la tienda</span><input type="text" id="cfgNombre" value="${esc(S.cfg.nombre||'')}"></label>
+        <label class="field"><span>Dirección (sale en el ticket)</span><input type="text" id="cfgDir" value="${esc(S.cfg.direccion||'')}"></label>
+        <label class="field"><span>Teléfono (sale en el ticket)</span><input type="text" id="cfgTel" value="${esc(S.cfg.telefono||'')}" inputmode="tel"></label>
+        <label class="field"><span>Mensaje al final del ticket</span><input type="text" id="cfgMsg" value="${esc(S.cfg.mensaje||'')}"></label>
+        <div class="fgrid">
+          <label class="field"><span>Fondo de caja normal</span><input type="number" id="cfgFondo" min="0" step="any" value="${num(S.cfg.fondo)}"></label>
+          <label class="field"><span>Impresora de tickets</span><select id="cfgAncho"><option value="32" ${num(S.cfg.ancho)<40?'selected':''}>58 mm</option><option value="42" ${num(S.cfg.ancho)>=40?'selected':''}>80 mm</option></select></label>
+        </div>
+        <label class="switch"><input type="checkbox" id="cfgAuto" ${ls.get('auto_print')?'checked':''}> Imprimir el ticket al cobrar (en este equipo)</label>
+        <div class="row"><button class="btn primary" id="cfgGuardar">Guardar</button></div>
+      </div>
+      <div class="card stack">
+        <h3>Margen que quieres ganar</h3>
+        <p class="muted small">Se usa para el precio sugerido en compras y para marcar productos con margen bajo. Margen = lo que ganas ÷ precio de venta.</p>
+        <label class="field" style="max-width:200px"><span>General (%)</span><input type="number" id="mgGen" min="0" max="90" step="1" value="${num(S.cfg.margen||25)}"></label>
+        ${cats.length?`<div class="tablewrap"><table><thead><tr><th>Categoría</th><th class="r">Margen %</th></tr></thead><tbody>${cats.map(c=>`<tr><td>${esc(c)}</td><td class="r"><input type="number" data-mgcat="${esc(c)}" min="0" max="90" step="1" value="${S.cfg.margenes&&S.cfg.margenes[c]!==undefined?num(S.cfg.margenes[c]):''}" placeholder="${num(S.cfg.margen||25)}" aria-label="Margen de ${esc(c)}"></td></tr>`).join('')}</tbody></table></div>`:''}
+        <div class="row"><button class="btn primary" id="mgGuardar">Guardar márgenes</button></div>
+      </div>
+      <div class="card stack">
+        <h3>Modo caja para tu empleada</h3>
+        <p class="muted small">En modo caja solo se ve <b>Vender</b> y <b>Corte de caja</b>: sin costos, compras, gastos ni reportes, y no se pueden cancelar ventas. El corte es "a ciegas": la empleada no ve cuánto debería haber.</p>
+        <label class="field" style="max-width:220px"><span>PIN para salir del modo caja</span><input type="password" id="pinNew" inputmode="numeric" placeholder="${Store.get('config','pin')?'Ya hay uno; escribe otro para cambiarlo':'De 4 a 8 números'}" autocomplete="new-password"></label>
+        <div class="row"><button class="btn" id="pinGuardar">Guardar PIN</button><button class="btn primary" id="modoCajaOn">Poner este equipo en modo caja</button></div>
+      </div>
+      <div class="card stack">
+        <h3>Respaldo</h3>
+        <p class="muted small">Descarga un respaldo cada semana y guárdalo en tu correo o USB. El respaldo completo (.json) se puede volver a cargar si cambias de computadora; el de Excel es para revisar.</p>
+        <div class="row"><button class="btn primary" id="btnRespaldoJson">Respaldo completo (.json)</button><label class="btn" for="fileRestore" style="cursor:pointer">Restaurar respaldo</label><input type="file" id="fileRestore" accept=".json,application/json" hidden><button class="btn" id="btnRespaldo">Respaldo en Excel</button></div>
+        <p class="muted small">Versión ${APP_VERSION} · equipo ${DEV}</p>
+      </div>
+    </div>`;
+  bindSync();
+  $('#cfgGuardar').onclick = () => { S.cfg = {...S.cfg, nombre:$('#cfgNombre').value.trim()||'Mi tienda', direccion:$('#cfgDir').value.trim(), telefono:$('#cfgTel').value.trim(), mensaje:$('#cfgMsg').value.trim(), fondo:r2(num($('#cfgFondo').value)), ancho:num($('#cfgAncho').value)}; ls.set('auto_print', $('#cfgAuto').checked || null); saveCfg(); renderHeader(); toast('Datos guardados'); };
+  $('#mgGuardar').onclick = () => { const margenes = {}; $$('[data-mgcat]').forEach(el => { if (el.value !== '') margenes[el.dataset.mgcat] = num(el.value); }); S.cfg = {...S.cfg, margen:num($('#mgGen').value)||25, margenes}; saveCfg(); toast('Márgenes guardados'); };
+  $('#pinGuardar').onclick = async () => { const v = $('#pinNew').value.trim(); if (!/^\d{4,8}$/.test(v)){ toast('El PIN debe ser de 4 a 8 números.'); return; } Store.put('config', 'pin', {h: await sha256('mitienda:'+v)}); toast('PIN guardado'); renderAjustes(); };
+  $('#modoCajaOn').onclick = () => { ls.set('pos_modo','caja'); setModo('caja'); toast(Store.get('config','pin') ? 'Este equipo quedó en modo caja' : 'Modo caja activado. Pon un PIN en Ajustes para que no se pueda salir sin él.'); };
+  $('#btnRespaldoJson').onclick = () => { const data = {app:'mitienda', version:APP_VERSION, fecha:new Date().toISOString(), datos:Store.exportAll()}; download(`respaldo-${S.hoy}.json`, new Blob([JSON.stringify(data)], {type:'application/json'})); };
+  $('#fileRestore').onchange = async e => {
+    const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+    let data; try { data = JSON.parse(await f.text()); } catch { toast('Ese archivo no es un respaldo válido.'); return; }
+    if (!data || data.app !== 'mitienda' || !data.datos){ toast('Ese archivo no es un respaldo de esta app.'); return; }
+    const n = Object.values(data.datos).reduce((a,l)=>a+(Array.isArray(l)?l.length:0),0);
+    const m = openModal(`<div class="modal-h"><h2>Restaurar respaldo</h2><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+      <p>Respaldo del <b>${esc(new Date(data.fecha).toLocaleString('es-MX'))}</b> con ${n} registros.</p><p class="muted small" style="margin-top:8px">Se agregan a lo que ya hay en este equipo; los registros iguales se reemplazan por los del respaldo.</p>
+      <div class="modal-f"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="rsOk">Restaurar</button></div>`);
+    $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+    $('#rsOk', m).onclick = () => { Store.importAll(data.datos); prodsDirty = true; loadCfg(); closeModal(); toast('Respaldo restaurado'); renderAll(); };
+  };
+  $('#btnRespaldo').onclick = () => {
+    const det = [];
+    for (const t of ticketsDe('0000-00-00','9999-99-99')) for (const i of t.items) det.push({Fecha:t.fecha, Hora:hhmm(t.t), Folio:t.f, Producto:i.n, Codigo:i.c, Cantidad:i.q, Precio:i.pr, Importe:i.imp, Pago:t.pago, Estado:t.x?'Cancelada':'OK'});
+    const compras = [...S.compras.values()].flatMap(k => k.items.map(i => ({Fecha:k.fecha, Proveedor:k.prov, Folio:k.folio||'', Producto:i.n, Piezas:i.pzas, 'Costo por pieza':i.cr, Importe:i.imp, Pago:k.pago, Pagada:k.pagada?'Sí':'No'})));
+    const gastos = [...S.gastos.values()].map(g => ({Fecha:g.fecha, Tipo:g.cat, Concepto:g.concepto||'', Monto:num(g.monto)}));
+    const provs = [...S.provs.values()].map(p => ({Proveedor:p.nombre, Contacto:p.contacto||'', Telefono:p.tel||'', Pasa:p.visita||'', 'Dias de credito':num(p.dias), Notas:p.notas||''}));
+    xlsxDownload(`respaldo-${S.hoy}.xlsx`, [['Productos', P.all().map(prodRow)], ['Ventas', det], ['Compras', compras], ['Gastos', gastos], ['Proveedores', provs]]);
+  };
+}
+async function salirModoCaja(){
+  const pin = Store.get('config','pin');
+  if (!pin || !pin.h){ ls.set('pos_modo', null); setModo('admin'); return; }
+  const m = openModal(`<div class="modal-h"><h2>Salir del modo caja</h2><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <label class="field"><span>PIN</span><input type="password" id="pinIn" inputmode="numeric" autofocus autocomplete="off"></label><div class="small" id="pinErr" style="color:var(--bad);margin-top:6px"></div>
+    <div class="modal-f"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="pinOk">Entrar</button></div>`);
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  const ok = async () => { const h = await sha256('mitienda:'+$('#pinIn',m).value.trim()); if (h === pin.h){ closeModal(); ls.set('pos_modo', null); setModo('admin'); } else { $('#pinErr',m).textContent = 'PIN incorrecto.'; $('#pinIn',m).select(); } };
+  $('#pinOk', m).onclick = ok; m.addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); ok(); } });
+}
+
+/* ================= vistas y modo ================= */
+const TABS_ADMIN = [['vender','Vender'],['caja','Caja y corte'],['compras','Compras'],['inventario','Inventario'],['productos','Productos'],['gastos','Gastos'],['reportes','Reportes'],['ajustes','Ajustes']];
+const TABS_CAJA = [['vender','Vender'],['caja','Corte de caja']];
+function tabs(){ return admin() ? TABS_ADMIN : TABS_CAJA; }
+function renderTabs(){
+  $('#tabs').innerHTML = tabs().map(([v,l]) => `<a href="#${v}" data-v="${v}" ${v===S.view?'aria-current="page"':''}>${l}</a>`).join('');
+  $('#modeChip').textContent = admin() ? 'Administración' : 'Caja'; $('#modeChip').className = 'modechip' + (admin()?' adm':'');
+  $('#modeBtnBox').innerHTML = !admin() ? '<button class="btn sm" id="btnSalirCaja">Salir de modo caja</button>' : '';
+  const sb = $('#btnSalirCaja'); if (sb) sb.onclick = salirModoCaja;
+}
+function setModo(m){
+  S.modo = m === 'caja' ? 'caja' : 'admin';
+  renderTabs(); showView(admin() ? (location.hash.slice(1) || 'reportes') : 'vender');
+}
+function showView(v){
+  if (!tabs().some(t => t[0] === v)) v = 'vender';
+  S.view = v; if (admin()) ls.set('pos_vista', v);
+  if (location.hash.slice(1) !== v) history.replaceState(null, '', '#'+v);
+  for (const sec of $$('main > section.view')) sec.hidden = sec.id !== 'v-'+v;
+  $$('#tabs a').forEach(a => { if (a.dataset.v === v) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current'); });
+  renderView(true);
+  if (v === 'reportes') loadReporte();
+  if (v === 'vender') setTimeout(focusScan, 0);
+  window.scrollTo(0,0);
+}
+window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (v && v !== S.view && !v.startsWith('conectar')) showView(v); });
+function renderHeader(){ $('#storeName').textContent = S.cfg.nombre || 'Mi tienda'; document.title = (S.cfg.nombre || 'Mi tienda') + ' · Punto de venta'; $('#todayLbl').textContent = new Date().toLocaleDateString('es-MX',{weekday:'long', day:'numeric', month:'long'}); }
+function typingIn(sel){ const a = document.activeElement; return !!(a && a.closest && a.closest(sel) && (a.tagName === 'INPUT' || a.tagName === 'SELECT' || a.tagName === 'TEXTAREA')); }
+function renderView(force){
+  const v = S.view;
+  if (v === 'vender'){ renderCajaCerrada(); renderChips(); renderGrid(); renderCart(); }
+  else if (v === 'caja'){ if (force || !typingIn('#cajaCols')) renderCaja(); else renderVentasHoy(); }
+  else if (v === 'compras'){ if (force || !typingIn('#comprasBox')) renderCompras(); }
+  else if (v === 'inventario'){ if (force || !typingIn('#invBox')) renderInventario(); }
+  else if (v === 'productos') renderProductos();
+  else if (v === 'gastos'){ if (force || !typingIn('#gastosBox')) renderGastos(); }
+  else if (v === 'reportes'){ renderVivo(); if (force || !typingIn('#v-reportes')) loadReporte(); }
+  else if (v === 'ajustes'){ if (force || !typingIn('#ajustesBox')) renderAjustes(); }
+}
+let rq = 0;
+function renderAll(){ cancelAnimationFrame(rq); rq = requestAnimationFrame(() => { renderHeader(); renderView(false); syncUI(); }); }
+
+/* ================= estado de sincronización (chip) ================= */
+function syncUI(){
+  const el = $('#sync'); const n = Sync.pending();
+  let cls = 'ok', txt = 'Guardado';
+  if (!Store.ok){ cls='bad'; txt='Sin almacenamiento'; }
+  else if (Sync.state === 'off'){ cls='ok'; txt='Guardado en este equipo'; }
+  else if (Sync.state === 'login'){ cls='busy'; txt='Inicia sesión para sincronizar'; }
+  else if (Sync.state === 'error'){ cls='bad'; txt='Error al sincronizar'; }
+  else if (Sync.state === 'offline'){ cls='bad'; txt= n ? `Sin internet · ${n} por subir` : 'Sin internet'; }
+  else if (Sync.busy || n){ cls='busy'; txt='Sincronizando…'; }
+  else { cls='ok'; txt='Sincronizado'; }
+  el.className = 'sync ' + cls; el.lastElementChild.textContent = txt;
+}
+$('#sync').addEventListener('click', () => { if (admin()) showView('ajustes'); else Sync.kick(); });
+Sync.onChange = () => { syncUI(); if (S.view === 'ajustes' && !typingIn('#ajustesBox')) renderAjustes(); };
+
+/* ================= instalar y actualizar ================= */
+let installEvt = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('#btnInstalar').hidden = false; });
+window.addEventListener('appinstalled', () => { $('#btnInstalar').hidden = true; toast('App instalada'); });
+$('#btnInstalar').onclick = async () => { if (!installEvt) return; installEvt.prompt(); try { await installEvt.userChoice; } catch {} installEvt = null; $('#btnInstalar').hidden = true; };
+if ('serviceWorker' in navigator && location.protocol !== 'file:'){
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    const ask = w => { $('#updateRoot').innerHTML = `<div class="update-bar" role="status"><span>Hay una versión nueva de la app.</span><button class="btn sm" id="btnUpd">Actualizar</button></div>`; $('#btnUpd').onclick = () => w.postMessage('skipWaiting'); };
+    if (reg.waiting && navigator.serviceWorker.controller) ask(reg.waiting);
+    reg.addEventListener('updatefound', () => { const w = reg.installing; if (!w) return; w.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) ask(w); }); });
+    setInterval(() => reg.update().catch(()=>{}), 60*60*1000);
+  }).catch(()=>{});
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (reloaded) return; reloaded = true; location.reload(); });
+}
+
+/* ================= arranque ================= */
+function loadCfg(){ const c = Store.get('config','tienda'); S.cfg = {...CFG_DEFAULT, ...(c||{})}; }
+setInterval(() => { const t = ymd(new Date()); if (t !== S.hoy){ S.hoy = t; renderAll(); } }, 30000);
+async function start(){
+  const linked = Sync.readLink();
+  await Store.open();
+  if (!Store.ok) $('#globalBanner').innerHTML = `<div class="banner bad"><p><b>Este navegador no permite guardar datos</b> (¿ventana privada?). Abre la app en una ventana normal.</p></div>`;
+  loadCfg();
+  const saved = ls.get('pos_carrito');
+  if (saved && Array.isArray(saved.cart)){ S.cart = saved.cart; S.mayTicket = !!saved.may; }
+  S.draft = ls.get('pos_compra_borrador'); S.conteo = ls.get('pos_conteo');
+  Store.on(coll => { if (coll === 'productos' || coll === 'stock' || coll === '*') prodsDirty = true; if (coll === 'config' || coll === '*') loadCfg(); renderAll(); });
+  S.modo = ls.get('pos_modo') === 'caja' ? 'caja' : 'admin';
+  renderTabs();
+  const initial = linked ? 'ajustes' : (location.hash.slice(1) || (admin() ? (ls.get('pos_vista') || 'vender') : 'vender'));
+  showView(initial);
+  renderHeader(); syncUI();
+  await Sync.init();
+  syncUI();
+  if (linked && admin()){ showView('ajustes'); toast('Conexión configurada. Ahora entra con el correo y contraseña de la tienda.'); }
+  else if (linked) toast('Conexión configurada. Sal del modo caja para iniciar sesión.');
+}
+start();
+})();

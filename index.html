@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="es-MX">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Mi Tienda · Punto de venta</title>
+<meta name="description" content="Punto de venta y administración para tienda de abarrotes: caja, inventario, compras, gastos y reportes.">
+<meta name="theme-color" content="#2340A8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Mi Tienda">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Mono:wght@400;500;600&family=Public+Sans:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+<header class="top"><div class="top-in">
+  <div class="brand"><div class="row" style="gap:8px;flex-wrap:nowrap;min-width:0"><h1 id="storeName">Mi tienda</h1><span class="modechip" id="modeChip">Caja</span></div><span class="small" id="todayLbl"></span></div>
+  <nav class="tabs" id="tabs" aria-label="Secciones"></nav>
+  <div class="row" style="gap:8px"><button class="btn sm install-btn" id="btnInstalar" hidden>Instalar app</button><span id="modeBtnBox"></span><button class="sync busy" id="sync" title="Estado de la sincronización"><i></i><span>Cargando…</span></button></div>
+</div></header>
+
+<main>
+  <div id="globalBanner"></div>
+
+  <section class="view" id="v-vender" hidden>
+    <div id="cajaCerrada"></div>
+    <div class="caja-grid">
+      <div style="min-width:0">
+        <div class="scanrow">
+          <div class="scanbox">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 5v14M7 5v14M11 5v14M14 5v14M18 5v14M21 5v14"/></svg>
+            <input type="search" id="scan" placeholder="Escanea el código o escribe el nombre" autocomplete="off" aria-label="Código o nombre del producto">
+          </div>
+          <button class="cam-btn" id="btnCam" hidden title="Escanear con la cámara" aria-label="Escanear con la cámara">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2M7 12h10"/></svg>
+          </button>
+        </div>
+        <div class="hint"><kbd>Enter</kbd> agrega · <kbd>3*código</kbd> agrega 3 piezas · <kbd>Enter</kbd> con la casilla vacía o <kbd>F2</kbd> cobra</div>
+        <div id="scanMsg"></div>
+        <div class="chips" id="chips" role="group" aria-label="Filtrar productos"></div>
+        <div class="pgrid" id="pgrid"></div>
+      </div>
+      <aside class="ticket" aria-label="Venta actual">
+        <div class="ticket-head spread">
+          <div><div class="lbl">Venta actual</div><div class="mono small muted" id="folioLbl">Folio —</div></div>
+          <label class="switch" id="mayBox" title="Usa el precio de mayoreo en todos los productos que lo tengan"><input type="checkbox" id="mayTicket"> Precio mayoreo</label>
+        </div>
+        <div class="lines" id="lines"></div>
+        <div class="total-band"><span id="artCount">0 artículos</span><strong id="cartTotal">$0.00</strong></div>
+        <div class="ticket-actions">
+          <button class="btn" id="btnVaciar">Vaciar</button>
+          <button class="btn primary big" id="btnCobrar">Cobrar <span class="kbd" style="background:transparent;border-color:currentColor">F2</span></button>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <section class="view" id="v-caja" hidden>
+    <div class="cols" id="cajaCols"></div>
+    <div style="margin-top:20px" class="stack">
+      <div class="spread"><h2>Ventas de hoy</h2><span class="muted small" id="ventasHoyLbl"></span></div>
+      <div id="ventasHoy"></div>
+    </div>
+  </section>
+
+  <section class="view" id="v-compras" hidden><div id="comprasBox"></div></section>
+
+  <section class="view" id="v-inventario" hidden><div id="invBox"></div></section>
+
+  <section class="view" id="v-productos" hidden>
+    <div class="spread" style="margin-bottom:12px">
+      <h2>Productos</h2>
+      <div class="row">
+        <button class="btn" id="btnPlantilla">Descargar plantilla</button>
+        <label class="btn" for="fileImport" style="cursor:pointer">Importar Excel</label>
+        <input type="file" id="fileImport" accept=".xlsx,.xls,.csv" hidden>
+        <button class="btn" id="btnExportCat">Exportar catálogo</button>
+        <button class="btn primary" id="btnNuevoProd">Nuevo producto</button>
+      </div>
+    </div>
+    <div class="row" style="margin-bottom:12px">
+      <div style="flex:2;min-width:200px"><input type="search" id="pBuscar" placeholder="Buscar por nombre o código" aria-label="Buscar producto"></div>
+      <div style="flex:1;min-width:150px"><select id="pCat" aria-label="Categoría"></select></div>
+      <div style="flex:1;min-width:150px"><select id="pFiltro" aria-label="Filtro">
+        <option value="">Todos</option><option value="bajo">Por resurtir</option><option value="margen">Margen debajo del objetivo</option><option value="sin">Sin código de barras</option><option value="neg">Existencia negativa</option>
+      </select></div>
+    </div>
+    <div id="ejemplosBanner"></div>
+    <div id="prodTabla"></div>
+  </section>
+
+  <section class="view" id="v-gastos" hidden><div id="gastosBox"></div></section>
+
+  <section class="view" id="v-reportes" hidden>
+    <div class="card" style="margin-bottom:16px">
+      <div class="spread" style="margin-bottom:10px"><h3>Hoy, en vivo</h3><span class="muted small" id="vivoLbl"></span></div>
+      <div class="kpis" id="vivo"></div>
+    </div>
+    <div class="spread" style="margin-bottom:12px">
+      <div class="seg" id="rangoSeg" role="group" aria-label="Periodo">
+        <button data-r="hoy">Hoy</button><button data-r="ayer">Ayer</button><button data-r="7">7 días</button><button data-r="mes">Este mes</button><button data-r="mesant">Mes pasado</button><button data-r="custom">Fechas</button>
+      </div>
+      <div class="row">
+        <span id="customRange" class="row" hidden><input type="date" id="rDesde" aria-label="Desde" style="width:auto"><span class="muted">a</span><input type="date" id="rHasta" aria-label="Hasta" style="width:auto"><button class="btn" id="rAplicar">Ver</button></span>
+        <button class="btn" id="btnExportVentas">Descargar reporte (Excel)</button>
+      </div>
+    </div>
+    <div id="rep"></div>
+  </section>
+
+  <section class="view" id="v-ajustes" hidden><div id="ajustesBox"></div></section>
+</main>
+<div id="modalRoot"></div>
+<div id="toastRoot"></div>
+<div id="updateRoot"></div>
+
+<script src="vendor/xlsx.full.min.js" defer></script>
+<script src="vendor/supabase.js" defer></script>
+<script src="js/store.js" defer></script>
+<script src="js/app.js" defer></script>
+</body>
+</html>
