@@ -85,6 +85,19 @@ También puedes llenar la **plantilla** (Productos → *Descargar plantilla*).
 ### Modo caja (para la empleada)
 **Ajustes** → pon un **PIN** → *Poner este equipo en modo caja*. Solo verá **Vender** y **Corte de caja** (corte a ciegas, sin ver cuánto debería haber). Para salir: botón *Salir de modo caja* + PIN.
 
+### Dos empresas en un mismo punto de venta
+**Ajustes** → *Dos empresas en un mismo punto de venta* → activa **Manejar dos empresas** y escribe el nombre, nombre corto y RFC de cada una.
+
+| Qué | Cómo funciona |
+|---|---|
+| Productos | Cada producto es de una empresa (se elige al darlo de alta o con la columna **Empresa** del Excel). Un mismo código de barras solo puede estar en una empresa. |
+| Venta | Si hay productos de las dos, el cliente paga **una sola suma** y salen **dos tickets**, cada uno con el nombre, RFC y folio de su empresa. |
+| Cancelar | Una venta que se cobró junta se cancela completa (los dos tickets). |
+| Caja | El cajón es uno solo. El corte muestra cuánto efectivo, tarjeta y transferencia le toca a cada empresa. |
+| Compras | Cada compra es de una empresa; solo deja agregar productos de esa empresa. |
+| Gastos | De una empresa o de las dos (se reparten mitad y mitad). |
+| Reportes, inventario, productos | Arriba aparece **Ver: Las dos / Empresa 1 / Empresa 2**. En "Las dos" hay una tabla que compara ambas. |
+
 ---
 
 ## 7. Mejoras respecto a la versión original

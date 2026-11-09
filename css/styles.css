@@ -4,6 +4,7 @@
   --fg:#151A2D; --muted:#5A627A;
   --accent:#2340A8; --accent-fg:#FFFFFF; --accent-soft:#E3E8FA;
   --maiz:#F4B400; --on-maiz:#1E1600;
+  --e2:#8A3FB8; --e2-soft:#F1E6F8;
   --ok:#1C7C4A; --ok-soft:#DFF2E7; --warn:#A86400; --warn-soft:#FCEFD7; --bad:#BE3328; --bad-soft:#FBE3E0;
   --shadow:0 1px 2px rgba(21,26,45,.06),0 6px 20px rgba(21,26,45,.06);
   --f-display:"Bricolage Grotesque","Segoe UI",system-ui,sans-serif;
@@ -16,6 +17,7 @@
   --fg:#E7EAF4; --muted:#9AA2BC;
   --accent:#8CA0FF; --accent-fg:#0E1120; --accent-soft:#232C55;
   --maiz:#F6C445; --on-maiz:#1E1600;
+  --e2:#D39BFF; --e2-soft:#33204A;
   --ok:#52C48C; --ok-soft:#173326; --warn:#F0AA45; --warn-soft:#3A2A10; --bad:#FF7466; --bad-soft:#3E1A17;
   --shadow:0 1px 2px rgba(0,0,0,.3),0 6px 20px rgba(0,0,0,.25); color-scheme:dark}}
 :root[data-theme="dark"]{
@@ -23,6 +25,7 @@
   --fg:#E7EAF4; --muted:#9AA2BC;
   --accent:#8CA0FF; --accent-fg:#0E1120; --accent-soft:#232C55;
   --maiz:#F6C445; --on-maiz:#1E1600;
+  --e2:#D39BFF; --e2-soft:#33204A;
   --ok:#52C48C; --ok-soft:#173326; --warn:#F0AA45; --warn-soft:#3A2A10; --bad:#FF7466; --bad-soft:#3E1A17;
   --shadow:0 1px 2px rgba(0,0,0,.3),0 6px 20px rgba(0,0,0,.25); color-scheme:dark}
 *{box-sizing:border-box}
@@ -204,3 +207,13 @@ img{max-width:100%}
   nav.tabs a{flex:0 0 auto}
   .ticket-actions .btn.big{padding:12px 14px}
 }
+/* ===== dos empresas en un mismo punto de venta ===== */
+.chip.e1{background:var(--accent-soft);color:var(--accent)} .chip.e2{background:var(--e2-soft);color:var(--e2)}
+.empbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+.empbar .seg button.e2[aria-pressed="true"]{background:var(--e2);color:#fff}
+.cart-emp{display:flex;flex-direction:column;gap:4px;padding:8px 14px;border-top:1px dashed var(--line);font-size:.85rem}
+.cart-emp div{display:flex;justify-content:space-between;gap:8px}
+.emp-sel{display:flex;gap:6px;flex-wrap:wrap}
+.emp-sel label{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:8px;padding:6px 10px;cursor:pointer;font-weight:600;font-size:.88rem}
+.emp-sel input{accent-color:var(--accent)}
+.tile.t-e1{border-left:4px solid var(--accent)} .tile.t-e2{border-left:4px solid var(--e2)}
