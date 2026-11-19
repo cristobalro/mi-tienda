@@ -1,5 +1,5 @@
 /* Service worker: guarda la app en el equipo para que abra sin internet. */
-const VERSION = 'mitienda-v1.1.0';
+const VERSION = 'mitienda-v1.2.0';
 const SHELL = [
   './', './index.html', './css/styles.css', './js/store.js', './js/app.js',
   './vendor/xlsx.full.min.js', './vendor/supabase.js', './manifest.webmanifest',

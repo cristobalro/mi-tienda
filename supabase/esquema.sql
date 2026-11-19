@@ -21,8 +21,9 @@ drop policy if exists "cambiar propios" on public.registros;
 drop policy if exists "borrar propios" on public.registros;
 create policy "leer propios"    on public.registros for select using (tienda = auth.uid());
 create policy "crear propios"   on public.registros for insert with check (tienda = auth.uid());
-create policy "cambiar propios" on public.registros for update using (tienda = auth.uid()) with check (tienda = auth.uid());
-create policy "borrar propios"  on public.registros for delete using (tienda = auth.uid());
+-- El historial de cambios (coleccion 'bitacora') solo se agrega: no se puede modificar ni borrar
+create policy "cambiar propios" on public.registros for update using (tienda = auth.uid() and coleccion <> 'bitacora') with check (tienda = auth.uid() and coleccion <> 'bitacora');
+create policy "borrar propios"  on public.registros for delete using (tienda = auth.uid() and coleccion <> 'bitacora');
 
 -- La hora de cada cambio la pone el servidor (así no importa si un equipo tiene mal la hora)
 create or replace function public.registros_tocar() returns trigger

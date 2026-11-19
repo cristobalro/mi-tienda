@@ -123,7 +123,7 @@ const Store = {
   },
   exportAll(){ const out = {}; for (const [c, m] of this.colls) out[c] = [...m.values()]; return out; },
   importAll(obj){
-    for (const [c, list] of Object.entries(obj || {})){ if (!Array.isArray(list)) continue; for (const d of list) if (d && d.id !== undefined) { this.map(c).set(String(d.id), d); this._queue(c, String(d.id), d, true); } }
+    for (const [c, list] of Object.entries(obj || {})){ if (!Array.isArray(list) || c === 'bitacora') continue; for (const d of list) if (d && d.id !== undefined) { this.map(c).set(String(d.id), d); this._queue(c, String(d.id), d, true); } }
     this.emit('*');
   }
 };
@@ -199,8 +199,10 @@ const Sync = {
       const keys = [...Store.outbox.keys()].slice(0, 300);
       const vers = keys.map(k => Store.outbox.get(k));
       const rows = keys.map(k => { const i = k.indexOf('/'); const coll = k.slice(0, i), id = k.slice(i + 1); const d = Store.get(coll, id); return {tienda: uid, coleccion: coll, id, datos: d || {}, borrado: !d}; });
-      const {error} = await this.client.from(TABLE).upsert(rows, {onConflict: 'tienda,coleccion,id'});
-      if (error) throw new Error(error.message || 'Error al subir');
+      // la bitácora solo se agrega, nunca se cambia: se sube como "insertar si no existe"
+      const bit = rows.filter(r => r.coleccion === 'bitacora'), resto = rows.filter(r => r.coleccion !== 'bitacora');
+      if (resto.length){ const {error} = await this.client.from(TABLE).upsert(resto, {onConflict: 'tienda,coleccion,id'}); if (error) throw new Error(error.message || 'Error al subir'); }
+      if (bit.length){ const {error} = await this.client.from(TABLE).upsert(bit, {onConflict: 'tienda,coleccion,id', ignoreDuplicates: true}); if (error) throw new Error(error.message || 'Error al subir'); }
       Store.markClean(keys, vers);
     }
   },

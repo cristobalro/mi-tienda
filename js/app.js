@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -45,6 +45,85 @@ const S = {
 const CFG_DEFAULT = {...S.cfg};
 const DEV = (() => { let d = ls.get('pos_equipo'); if (!d || !/^[a-z0-9]+$/.test(d)){ d = Math.random().toString(36).slice(2,8); ls.set('pos_equipo', d); } return d; })();
 const admin = () => S.modo === 'admin';
+
+/* ================= candados y bitácora (historial de cambios) =================
+   - Con PIN puesto, todo equipo abre en modo caja, salvo el marcado como "equipo del administrador".
+   - Si se entra con PIN en otro equipo, se vuelve a bloquear sola tras 5 minutos sin uso.
+   - Lo sensible queda en la colección "bitacora": cada registro se agrega una vez y nunca se edita ni se borra. */
+const pinDoc = () => Store.get('config','pin');
+const hayPin = () => !!(pinDoc() && pinDoc().h);
+const eqAdmin = () => !!ls.get('pos_eq_admin');
+const eqNom = () => String(ls.get('pos_equipo_nom') || '').trim() || ('Equipo ' + DEV);
+const debeBloquear = () => hayPin() && !eqAdmin() && !desbloqueado;
+const BLOQ_MIN = 5, PIN_MAX = 5, PIN_ESPERA_MIN = 5;
+let desbloqueado = false, ultUso = Date.now();
+const AREAS = {seg:'Seguridad', caja:'Caja', venta:'Ventas', prod:'Productos', inv:'Inventario', compra:'Compras', gasto:'Gastos', cfg:'Ajustes'};
+function bit(area, txt, {imp=false, motivo='', det='', k='', rol='', aut=false}={}){
+  const t = new Date().toISOString();
+  const id = t.replace(/\D/g,'').slice(0,17) + DEV + Math.random().toString(36).slice(2,6);
+  Store.put('bitacora', id, {t, f:ymd(new Date()), eq:DEV, eqn:eqNom(), rol: rol || S.modo, area, txt,
+    ...(imp?{imp:1}:{}), ...(motivo?{motivo}:{}), ...(det?{det}:{}), ...(k?{k}:{}), ...(aut?{aut:1}:{})}, {silent:true});
+  if (S.view === 'historial') renderAll();
+}
+/* Pide motivo y/o PIN del administrador. Devuelve {motivo} o null si se cancela. */
+function pedirPin({titulo='Autorización del administrador', texto='', motivo=false, pin=true, accion='', boton='Aceptar'}={}){
+  const conPin = pin && hayPin();
+  if (!conPin && !motivo) return Promise.resolve({motivo:''});
+  return new Promise(res => {
+    const m = openModal(`<div class="modal-h"><h2>${esc(titulo)}</h2><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+      <div class="stack">${texto?`<p class="muted small">${texto}</p>`:''}
+      ${motivo?`<label class="field"><span>Motivo (queda en el historial)</span><input type="text" id="pinMot" maxlength="140" autocomplete="off" autofocus placeholder="Ej. el cliente ya no lo quiso"></label>`:''}
+      ${conPin?`<label class="field"><span>PIN del administrador</span><input type="password" id="pinIn" inputmode="numeric" autocomplete="off" ${motivo?'':'autofocus'}></label>`:''}
+      <div class="small" id="pinErr" role="alert" style="color:var(--bad)"></div></div>
+      <div class="modal-f"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="pinOk">${esc(boton)}</button></div>`, {onClose: () => res(null)});
+    $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+    const err = t => { $('#pinErr', m).textContent = t; };
+    const ok = async () => {
+      const mot = motivo ? $('#pinMot', m).value.trim() : '';
+      if (motivo && mot.length < 3){ err('Escribe el motivo.'); $('#pinMot', m).focus(); return; }
+      if (conPin){
+        const b = ls.get('pos_pin_fail') || {n:0, hasta:0};
+        if (b.hasta > Date.now()){ err(`Demasiados intentos. Espera ${Math.ceil((b.hasta - Date.now())/60000)} min.`); return; }
+        const h = await sha256('mitienda:' + $('#pinIn', m).value.trim());
+        if (h !== pinDoc().h){
+          const n = (b.n||0) + 1;
+          ls.set('pos_pin_fail', n >= PIN_MAX ? {n:0, hasta:Date.now() + PIN_ESPERA_MIN*60000} : {n, hasta:0});
+          bit('seg', `PIN incorrecto${accion ? ' al intentar ' + accion : ''}`, {imp:true, k:'pinmal'});
+          err(n >= PIN_MAX ? `PIN incorrecto. Se bloqueó ${PIN_ESPERA_MIN} minutos.` : `PIN incorrecto (${n} de ${PIN_MAX}).`);
+          $('#pinIn', m).value = ''; $('#pinIn', m).focus(); return;
+        }
+        ls.set('pos_pin_fail', null);
+      }
+      res({motivo:mot}); closeModal();
+    };
+    $('#pinOk', m).onclick = ok;
+    m.addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); ok(); } });
+  });
+}
+function bloquear(auto){
+  if (!admin()) return;
+  bit('seg', auto ? `Administración se bloqueó sola (${BLOQ_MIN} minutos sin uso)` : 'Bloqueó administración: el equipo regresó a modo caja', {rol:'admin'});
+  desbloqueado = false; ls.set('pos_modo', 'caja'); setModo('caja');
+}
+['pointerdown','keydown'].forEach(ev => document.addEventListener(ev, () => { ultUso = Date.now(); }, true));
+setInterval(() => { if (admin() && hayPin() && !eqAdmin() && Date.now() - ultUso > BLOQ_MIN*60000) bloquear(true); }, 15000);
+
+/* Si alguien atrasa la fecha u hora del equipo podría registrar en días pasados: se detecta y se frena la caja.
+   Se compara con la hora más adelantada que ya vio este equipo y con la hora del servidor (última sincronización). */
+let relojMal = false;
+function revisarReloj(){
+  const now = Date.now(), visto = num(ls.get('pos_max_t')), serv = Date.parse(Store.meta.lastPull || '') || 0;
+  const mal = now < Math.max(visto, serv) - 15*60000;
+  if (mal && !relojMal) bit('seg', `La fecha u hora del equipo está atrasada (marca ${new Date(now).toLocaleString('es-MX')}; ya se había visto ${new Date(Math.max(visto, serv)).toLocaleString('es-MX')})`, {imp:true, k:'reloj'});
+  relojMal = mal;
+  if (!mal && now > visto) ls.set('pos_max_t', now);
+  const box = $('#relojBanner'); if (!box) return;
+  box.innerHTML = mal ? `<div class="banner bad"><p><b>La fecha u hora de esta computadora está atrasada.</b> No se puede vender ni abrir caja hasta corregirla (Configuración de Windows → Hora e idioma → Establecer la hora automáticamente).</p>${admin()?'<button class="btn sm" id="relojOk">Ya la corregí / es correcta</button>':''}</div>` : '';
+  const b = $('#relojOk'); if (b) b.onclick = async () => { const r = await pedirPin({titulo:'Aceptar la hora del equipo', texto:'Úsalo solo si la hora que muestra la computadora es la correcta.', motivo:true, accion:'aceptar la hora del equipo'}); if (!r) return;
+    ls.set('pos_max_t', Date.now()); bit('seg', `Aceptó la hora del equipo como correcta (${new Date().toLocaleString('es-MX')})`, {imp:true, motivo:r.motivo}); relojMal = false; revisarReloj(); };
+}
+setInterval(revisarReloj, 30000);
+const relojBloquea = () => { revisarReloj(); if (relojMal){ toast('La fecha u hora del equipo está atrasada. Corrígela para seguir.'); return true; } return false; };
 
 /* ================= dos empresas en un mismo punto de venta =================
    Cada producto pertenece a una empresa (e1 o e2). Al cobrar, la venta se parte
@@ -115,7 +194,7 @@ function editDia(fn){ const d = structuredClone(S.dia || blankDia()); d.fecha = 
 function ticketsDe(a, b){ const out = [], can = M('cancelaciones'); for (const c of M('tickets').values()){ if (c.fecha < a || c.fecha > b) continue; for (const t of (c.tickets||[])){ const k = can.get(t.id); out.push(k ? {...t, fecha:c.fecha, x:1, xt:k.xt} : {...t, fecha:c.fecha}); } } return out.sort((x,y)=>x.t.localeCompare(y.t)); }
 function todayTickets(){ return ticketsDe(S.hoy, S.hoy); }
 function turnoAbierto(){ return S.dia && S.dia.turno && S.dia.turno.abierto ? S.dia.turno : null; }
-function salidaCaja(monto, concepto, emp){ const tu = turnoAbierto(); if (!tu) return false; editDia(d => d.movs.push({id:uid(), t:new Date().toISOString(), tu:tu.num, tipo:'salida', monto:r2(monto), concepto, modo:S.modo, ...(emp ? {e:emp} : {})})); return true; }
+function salidaCaja(monto, concepto, emp){ const tu = turnoAbierto(); if (!tu) return false; bit('caja', `Sacó ${money(r2(monto))} de la caja: ${concepto}`); editDia(d => d.movs.push({id:uid(), t:new Date().toISOString(), tu:tu.num, tipo:'salida', monto:r2(monto), concepto, modo:S.modo, ...(emp ? {e:emp} : {})})); return true; }
 /* Desglose por empresa de un grupo de tickets y movimientos de caja */
 function porEmpresa(tickets, movs=[]){
   const out = {};
@@ -196,22 +275,28 @@ function renderCart(){
   $('#mayTicket').checked = S.mayTicket;
   $('#btnCobrar').disabled = !L.length;
 }
+function lineaDesc(i){ const l = S.cart[i]; const p = l && (l.snap || S.prods.get(l.id)); if (!p) return null;
+  const pr = l.snap ? num(l.snap.precio) : precioLinea(p, l.q).precio; return {n:p.nombre, q:l.q, u:p.unidad, pr, imp:r2(pr*l.q)}; }
+function bitQuita(i, q){ const d = lineaDesc(i); if (!d) return; const qq = q ?? d.q;
+  bit('venta', `Quitó ${qtyFmt(qq, d.u)} de "${d.n}" de la venta en curso (${money(r2(d.pr*qq))})`, {k:'quita', imp:!admin()}); }
 $('#lines').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.inc){ S.cart[+b.dataset.inc].q++; }
-  else if (b.dataset.dec){ const l = S.cart[+b.dataset.dec]; l.q = Math.max(0, l.q-1); if (!l.q) S.cart.splice(+b.dataset.dec,1); }
-  else if (b.dataset.del){ S.cart.splice(+b.dataset.del,1); }
+  else if (b.dataset.dec){ const l = S.cart[+b.dataset.dec]; bitQuita(+b.dataset.dec, 1); l.q = Math.max(0, l.q-1); if (!l.q) S.cart.splice(+b.dataset.dec,1); }
+  else if (b.dataset.del){ bitQuita(+b.dataset.del); S.cart.splice(+b.dataset.del,1); }
   else if (b.dataset.gr){ const i = +b.dataset.gr; const p = S.prods.get(S.cart[i].id); if (p) granelModal(p, i); return; }
   saveCart(); renderCart();
 });
 $('#lines').addEventListener('change', e => {
   const i = e.target.dataset.q; if (i === undefined) return;
   const q = Math.max(0, Math.round(num(e.target.value)));
+  if (S.cart[+i] && q < S.cart[+i].q) bitQuita(+i, r3(S.cart[+i].q - q));
   if (!q) S.cart.splice(+i,1); else S.cart[+i].q = q;
   saveCart(); renderCart();
 });
 $('#mayTicket').addEventListener('change', e => { S.mayTicket = e.target.checked; saveCart(); renderCart(); });
-$('#btnVaciar').addEventListener('click', () => { if (!S.cart.length) return; S.cart = []; S.mayTicket = false; saveCart(); renderCart(); focusScan(); });
+$('#btnVaciar').addEventListener('click', () => { if (!S.cart.length) return;
+  bit('venta', `Vació la venta en curso: ${S.cart.length} productos por ${money(cartTotal())}`, {k:'quita', imp:!admin()}); S.cart = []; S.mayTicket = false; saveCart(); renderCart(); focusScan(); });
 $('#btnCobrar').addEventListener('click', () => cobrarModal());
 
 /* ================= escaneo ================= */
@@ -383,6 +468,7 @@ function granelModal(p, idx){
 
 function cobrarModal(){
   if (!S.cart.length) return;
+  if (relojBloquea()) return;
   if (!turnoAbierto()){ toast('Primero abre la caja con el fondo inicial.'); showView('vender'); $('#fondoIni')?.focus(); return; }
   const total = cartTotal();
   let metodo = 'efectivo';
@@ -519,6 +605,22 @@ function ticketModal(tk){
 }
 
 /* ================= formulario de producto ================= */
+/* Qué cambió al editar un producto (para el historial) */
+function difProd(a, b, exA, exB){
+  const F = [['nombre','nombre'],['codigo','código'],['precio','precio',1],['ultCosto','costo',1],['precioMay','precio mayoreo',1],['minMay','mayoreo desde'],['categoria','categoría'],['unidad','unidad'],['minimo','mínimo'],['proveedor','proveedor']];
+  const out = {txt:[], imp:false, precio:false, exis:false};
+  for (const [k, lbl, din] of F){
+    let x = k === 'ultCosto' ? P.costoRef(a) : a[k], y = b[k];
+    const isNum = din || ['minMay','minimo'].includes(k);
+    if (isNum){ x = num(x); y = num(y); } else { x = String(x ?? ''); y = String(y ?? ''); }
+    if (x === y) continue;
+    out.txt.push(`${lbl} ${din ? money(x) : (x === '' ? '(vacío)' : x)} → ${din ? money(y) : (y === '' ? '(vacío)' : y)}`);
+    if (din){ out.imp = true; out.precio = true; }
+  }
+  if (multi() && empOf(a) !== empOf(b)){ out.txt.push(`empresa ${empCorto(empOf(a))} → ${empCorto(empOf(b))}`); out.imp = true; }
+  if (r3(num(exA)) !== r3(num(exB))){ out.txt.push(`existencia ${num(exA)} → ${num(exB)}`); out.imp = true; out.exis = true; }
+  return out;
+}
 function prodModal(init={}, done){
   const p = init.id ? {...init} : {codigo:'', nombre:'', categoria:'', unidad:'pza', costo:'', precio:'', precioMay:'', minMay:'', existencia:0, minimo:'', proveedor:'', fav:false, emp:empDefault(), ...init};
   const isNew = !init.id;
@@ -572,7 +674,7 @@ function prodModal(init={}, done){
   const del = $('#pf_del', m);
   if (del) del.onclick = () => {
     $('#pf_delbox', m).innerHTML = `<div class="confirmrow"><span class="small">¿Eliminar este producto?</span><button type="button" class="btn danger solid" id="pf_delok">Sí, eliminar</button><button type="button" class="btn" id="pf_delno">No</button></div>`;
-    $('#pf_delok', m).onclick = () => { P.remove(p.id); closeModal(); toast('Producto eliminado'); renderAll(); done && done(null); };
+    $('#pf_delok', m).onclick = () => { bit('prod', `Eliminó el producto "${p.nombre}"${p.codigo?' ('+p.codigo+')':''} con existencia de ${qtyFmt(num(p.existencia), p.unidad)}`, {imp:true}); P.remove(p.id); closeModal(); toast('Producto eliminado'); renderAll(); done && done(null); };
     $('#pf_delno', m).onclick = () => { $('#pf_delbox', m).innerHTML = '<button type="button" class="btn danger" id="pf_del2">Eliminar</button>'; $('#pf_del2', m).onclick = del.onclick; };
   };
   $('#pf', m).addEventListener('submit', e => {
@@ -591,6 +693,8 @@ function prodModal(init={}, done){
     delete np.ejemplo;
     const nuevaEx = r3(num($('#pf_exist',m).value)); const exAnt = num(prev.existencia);
     P.save(np); if (nuevaEx !== exAnt) P.addStock(id, r3(nuevaEx - exAnt));
+    if (isNew) bit('prod', `Dio de alta "${nombre}"${codigo?' ('+codigo+')':''}: precio ${money(precio)}, costo ${money(costo)}, existencia ${qtyFmt(nuevaEx, np.unidad)}${multi()?' · '+empCorto(np.emp):''}`);
+    else { const ch = difProd(prev, np, exAnt, nuevaEx); if (ch.txt.length) bit(ch.exis ? 'inv' : 'prod', `Modificó "${nombre}": ${ch.txt.join('; ')}`, {imp: ch.imp, k: ch.precio ? 'precio' : ch.exis ? 'ajuste' : ''}); }
     closeModal(); toast(isNew?'Producto registrado':'Cambios guardados'); renderAll(); done && done(np);
   });
 }
@@ -607,7 +711,8 @@ function renderCajaCerrada(){
   $('#fondoIni').onkeydown = e => { if (e.key === 'Enter') abrirCaja(num($('#fondoIni').value)); };
 }
 function abrirCaja(fondo){
-  editDia(d => { const nn = Math.max(d.turno?.num||0, ...(d.cortes||[]).map(c=>c.tu||0)) + 1; d.turno = {num:nn, inicio:new Date().toISOString(), fondo:r2(fondo), abierto:1, eq:DEV}; });
+  if (relojBloquea()) return;
+  editDia(d => { const nn = Math.max(d.turno?.num||0, ...(d.cortes||[]).map(c=>c.tu||0)) + 1; d.turno = {num:nn, inicio:new Date().toISOString(), fondo:r2(fondo), abierto:1, eq:DEV}; bit('caja', `Abrió caja (turno ${nn}) con fondo de ${money(r2(fondo))}`); });
   toast('Caja abierta'); renderAll(); focusScan();
 }
 function renderCaja(){
@@ -664,6 +769,7 @@ function renderCaja(){
       const concepto = $('#movConc').value.trim() || (tipo==='salida'?'Salida':'Entrada');
       const me = $('#movEmp') ? $('#movEmp').value : '';
       editDia(d => d.movs.push({id:uid(), t:new Date().toISOString(), tu:tu.num, tipo, monto, concepto, modo:S.modo, ...(me ? {e:me} : {})}));
+      bit('caja', `${tipo==='salida'?'Sacó':'Metió'} ${money(monto)} ${tipo==='salida'?'de':'a'} la caja: ${concepto}`, {imp: tipo==='salida' && !admin()});
       toast('Movimiento registrado'); renderCaja();
     };
     const cont = $('#corteCont');
@@ -676,6 +782,7 @@ function renderCaja(){
       $('#corteSi').onclick = () => {
         const rr = resumenTurno(tu), contado = r2(num(cont.value));
         editDia(d => { d.cortes.push({id:uid(), tu:tu.num, inicio:tu.inicio, fin:new Date().toISOString(), fondo:rr.fondo, ef:rr.ef, ta:rr.ta, tr:rr.tr, ent:rr.ent, sal:rr.sal, esperado:rr.esperado, contado, dif:r2(contado-rr.esperado), tickets:rr.ventas, cancelados:rr.cancelados, total:rr.total, utilidad:rr.utilidad, nota:$('#corteNota').value.trim(), ciego: admin()?0:1, ...(multi() ? {pe:rr.pe} : {})}); d.turno = {...d.turno, abierto:0}; });
+        { const dd = r2(contado - rr.esperado); bit('caja', `Cerró el turno ${tu.num}: debía haber ${money(rr.esperado)}, se contó ${money(contado)} (${dd===0?'cuadró exacto':dd<0?'faltante de '+money(-dd):'sobrante de '+money(dd)})`, {imp: dd !== 0, k: dd !== 0 ? 'cortedif' : ''}); }
         renderCaja(); renderAll();
         if (admin()) { toast('Corte guardado'); return; }
         const mm = openModal(`<div class="stack" style="text-align:center;align-items:center"><span class="chip ok">Corte guardado</span><h2>Turno ${tu.num} cerrado</h2><p class="muted">Entrega el efectivo y la nota a la encargada.</p></div><div class="modal-f" style="justify-content:center"><button class="btn primary" id="okCorte" autofocus>Listo</button></div>`);
@@ -706,27 +813,34 @@ function renderVentasHoy(){
   if (!tk.length){ $('#ventasHoy').innerHTML = `<div class="card empty"><strong>Todavía no hay ventas hoy</strong>Aparecerán aquí en cuanto se cobre la primera.</div>`; return; }
   $('#ventasHoy').innerHTML = `<div class="tablewrap"><table><thead><tr>${multi()?'<th>Empresa</th>':''}<th>Folio</th><th>Hora</th><th>Artículos</th><th>Pago</th><th class="r">Total</th><th></th></tr></thead><tbody>
     ${tk.map(t=>`<tr>${multi()?`<td>${empChip(t.e)}${t.g?' <span class="muted small" title="Esta venta se cobró junto con otro ticket">+1</span>':''}</td>`:''}<td class="mono">${t.f}</td><td class="mono">${hhmm(t.t)}</td><td style="min-width:180px">${esc(t.items.map(i=>i.n).join(', ').slice(0,90))}</td><td>${t.x?'<span class="chip bad">cancelada</span>':esc(t.pago)}</td><td class="r num" style="${t.x?'text-decoration:line-through;color:var(--muted)':''}">${money(t.total)}</td>
-      <td class="r" style="white-space:nowrap"><button class="btn ghost sm" data-ver="${t.id}">Ver</button>${admin() && !t.x && tu && t.tu===tu.num?`<span data-cbox="${t.id}"><button class="btn ghost sm" style="color:var(--bad)" data-can="${t.id}">Cancelar</button></span>`:''}</td></tr>`).join('')}
-    </tbody></table></div>${admin()?'':'<p class="muted small" style="margin-top:8px">Para cancelar una venta, pide a la encargada que lo haga desde administración.</p>'}`;
+      <td class="r" style="white-space:nowrap"><button class="btn ghost sm" data-ver="${t.id}">Ver</button>${!t.x && tu && t.tu===tu.num?`<span data-cbox="${t.id}"><button class="btn ghost sm" style="color:var(--bad)" data-can="${t.id}">Cancelar</button></span>`:''}</td></tr>`).join('')}
+    </tbody></table></div><p class="muted small" style="margin-top:8px">${admin()?'Solo se pueden cancelar ventas del turno abierto. Las de turnos cerrados y días anteriores quedan fijas.':'Para cancelar una venta se necesita el PIN del administrador.'}</p>`;
 }
 $('#ventasHoy').addEventListener('click', e => {
   const v = e.target.closest('[data-ver]'); if (v){ const t = todayTickets().find(x=>x.id===v.dataset.ver); if (t) ticketModal(grupoDe(t)); return; }
   const c = e.target.closest('[data-can]');
-  if (c){ const id = c.dataset.can; const t = todayTickets().find(x=>x.id===id); const otros = t ? grupoDe(t).filter(x => x.id !== id) : [];
-    $(`[data-cbox="${id}"]`).innerHTML = `<span class="confirmrow"><span class="small">${otros.length?`¿Cancelar la venta completa? También se cancela el ticket ${otros.map(o=>o.f+' de '+esc(empCorto(o.e))).join(', ')}, porque se cobraron juntos.`:'¿Cancelar?'}</span><button class="btn danger solid sm" data-cansi="${id}">Sí</button><button class="btn sm" data-canno>No</button></span>`; return; }
-  if (e.target.closest('[data-canno]')){ renderVentasHoy(); return; }
-  const si = e.target.closest('[data-cansi]'); if (si) cancelarVenta(si.dataset.cansi);
+  if (c){ cancelarModal(c.dataset.can); return; }
 });
-function cancelarVenta(id){
-  if (!admin()) return;
+async function cancelarModal(id){
+  const t = todayTickets().find(x => x.id === id); if (!t || t.x) return;
+  const tu = turnoAbierto(); if (!tu || t.tu !== tu.num){ toast('Solo se pueden cancelar ventas del turno abierto.'); return; }
+  const g = grupoDe(t).filter(x => !x.x), tot = r2(g.reduce((a,x)=>a+x.total,0));
+  const desc = g.length > 1 ? `Se cancelan los tickets ${g.map(o=>`${o.f} de ${esc(empCorto(empId(o.e)))}`).join(' y ')} (se cobraron juntos) por <b>${money(tot)}</b>. La mercancía regresa a su inventario.`
+    : `Ticket ${t.f} de las ${hhmm(t.t)} por <b>${money(tot)}</b>. La mercancía regresa al inventario.`;
+  const r = await pedirPin({titulo:'Cancelar venta', texto:desc, motivo:true, pin:!admin(), accion:`cancelar la venta ${t.f}`, boton:'Cancelar la venta'});
+  if (r) cancelarVenta(id, r.motivo);
+}
+function cancelarVenta(id, motivo=''){
   const t0 = todayTickets().find(x => x.id === id); if (!t0 || t0.x) return;
+  const tu = turnoAbierto(); if (!tu || t0.tu !== tu.num) return;
   // si se cobró junto con el ticket de la otra empresa, se cancelan los dos (fue un solo pago)
   const grupo = grupoDe(t0).filter(t => !t.x);
   for (const t of grupo){
     // la cancelación se guarda aparte para no chocar con el equipo que registró la venta
-    Store.put('cancelaciones', t.id, {fecha:t.fecha, xt:new Date().toISOString(), eq:DEV});
+    Store.put('cancelaciones', t.id, {fecha:t.fecha, xt:new Date().toISOString(), eq:DEV, motivo, por:S.modo});
     for (const it of t.items){ if (it.v) continue; P.addStock(it.p, it.q, -it.q); }
   }
+  bit('venta', `Canceló la venta ${grupo.map(t => (multi()?empCorto(empId(t.e))+' ':'')+'folio '+t.f).join(' y ')} de las ${hhmm(t0.t)} por ${money(r2(grupo.reduce((a,t)=>a+t.total,0)))} (${grupo.flatMap(t=>t.items).map(i=>i.n).join(', ').slice(0,120)})`, {imp:true, motivo, k:'cancel', aut:!admin()});
   toast(grupo.length > 1 ? `Venta cancelada (${grupo.map(t=>`${empCorto(empId(t.e))} folio ${t.f}`).join(' y ')}); la mercancía regresó a su inventario` : `Venta ${t0.f} cancelada; la mercancía regresó al inventario`); renderAll();
 }
 
@@ -784,7 +898,7 @@ $('#comprasBox').addEventListener('click', e => {
   const p2 = e.target.closest('[data-pg2]');
   if (p2){ const c = S.compras.get(p2.dataset.pg2); if (!c) return;
     if (p2.dataset.con === 'caja' && !salidaCaja(c.total, `Pago a ${c.prov}${c.folio?' folio '+c.folio:''}`, multi() ? empId(c.emp) : undefined)){ toast('Para pagar con efectivo de la caja, primero ábrela.'); return; }
-    saveDoc('compras', {...c, pagada:1, fpago:S.hoy, con:p2.dataset.con}); toast('Nota marcada como pagada'); renderCompras(); }
+    saveDoc('compras', {...c, pagada:1, fpago:S.hoy, con:p2.dataset.con}); bit('compra', `Marcó como pagada la nota de ${c.prov}${c.folio?' folio '+c.folio:''} por ${money(c.total)} (${p2.dataset.con==='caja'?'con efectivo de la caja':'transferencia u otro'})`); toast('Nota marcada como pagada'); renderCompras(); }
 });
 function draftHTML(){
   const d = S.draft; const tot = draftTotals(d); const provs = P.provNames();
@@ -902,6 +1016,8 @@ function guardarCompra(){
   if (d.pago === 'caja') salidaCaja(tot.total, `Compra a ${d.prov}${d.folio?' folio '+d.folio:''}`, multi() ? empId(d.emp) : undefined);
   if (!findProv(d.prov)) saveDoc('proveedores', {id:safeId(norm(d.prov)).slice(0,60)||('v'+uid()), nombre:d.prov, contacto:'', tel:'', visita:'', dias:d.pago==='credito'?num(d.dias):0, notas:''});
   const cambios = items.filter(i => i.precio !== i.precioAnt).length;
+  bit('compra', `Registró compra a ${d.prov}${d.folio?' folio '+d.folio:''} por ${money(tot.total)}: ${items.length} productos al inventario${cambios?`, ${cambios} precios de venta cambiados`:''}${d.fecha < S.hoy ? ' · con fecha anterior ('+fechaCorta(d.fecha)+')' : ''}`,
+    {imp: d.fecha < S.hoy || cambios > 0, k: cambios ? 'precio' : '', det: cambios ? items.filter(i => i.precio !== i.precioAnt).map(i => `${i.n}: ${money(i.precioAnt)} → ${money(i.precio)}`).join(' · ').slice(0, 600) : ''});
   S.draft = null; saveDraft(); toast(`Compra guardada: ${items.length} productos al inventario${cambios?`, ${cambios} precios actualizados`:''}`); renderCompras(); renderAll();
 }
 function compraModal(c){
@@ -917,7 +1033,9 @@ function compraModal(c){
   $$('[data-close]', m).forEach(b => b.onclick = closeModal);
   $('#cDel', m).onclick = () => { $('#cdBox', m).innerHTML = `<span class="confirmrow"><span class="small">Se borra el registro y se restan las piezas del inventario.</span><button class="btn danger solid" id="cDelSi">Borrar</button><button class="btn" id="cDelNo">No</button></span>`;
     $('#cDelNo', m).onclick = () => { closeModal(); compraModal(c); };
-    $('#cDelSi', m).onclick = () => { for (const i of c.items) P.addStock(i.p, -num(i.pzas)); delDoc('compras', c.id); closeModal(); toast('Compra borrada; inventario ajustado'); renderCompras(); renderAll(); }; };
+    $('#cDelSi', m).onclick = async () => { const r = await pedirPin({titulo:'Borrar compra', texto:`Compra a ${esc(c.prov)} del ${fechaCorta(c.fecha)} por ${money(c.total)}. Se restan ${c.items.length} productos del inventario.`, motivo:true, pin:false, boton:'Borrar'}); if (!r) return;
+      bit('compra', `Borró la compra a ${c.prov}${c.folio?' folio '+c.folio:''} del ${fechaCorta(c.fecha)} por ${money(c.total)}; se restaron sus piezas del inventario`, {imp:true, motivo:r.motivo});
+      for (const i of c.items) P.addStock(i.p, -num(i.pzas)); delDoc('compras', c.id); toast('Compra borrada; inventario ajustado'); renderCompras(); renderAll(); }; };
 }
 function provsModal(){
   const list = [...S.provs.values()].sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
@@ -1010,6 +1128,8 @@ function ajustar(p, real, motivo){
   const antes = num(p.existencia);
   P.addStock(p.id, r3(real - antes));
   editDia(d => d.ajustes.push({id:uid(), t:new Date().toISOString(), p:p.id, e:empOf(p), n:p.nombre, antes, despues:real, dif:r3(real-antes), costo:num(p.costo), motivo}));
+  const dif = r3(real - antes);
+  bit('inv', `Ajustó el inventario de "${p.nombre}": ${qtyFmt(antes, p.unidad)} → ${qtyFmt(real, p.unidad)} (${dif>0?'+':''}${dif}, ${money(r2(dif*num(p.costo)))} a costo)`, {imp:true, motivo, k:'ajuste'});
 }
 function renderConteo(){
   const box = $('#conteoBox'); const c = S.conteo; if (!box) return;
@@ -1043,7 +1163,7 @@ function renderProductos(){
   const nEj = P.all().filter(p=>p.ejemplo).length;
   $('#ejemplosBanner').innerHTML = nEj ? `<div class="banner"><p>Hay <b>${nEj} productos de ejemplo</b> para que pruebes. Bórralos cuando cargues los tuyos.</p><span id="ejBox"><button class="btn" id="btnBorrarEj">Borrar ejemplos</button></span></div>` : '';
   if (nEj) $('#btnBorrarEj').onclick = () => { $('#ejBox').innerHTML = `<span class="confirmrow"><span class="small">¿Borrar los ${nEj}?</span><button class="btn danger solid" id="ejSi">Sí, borrar</button><button class="btn" id="ejNo">No</button></span>`;
-    $('#ejNo').onclick = renderProductos; $('#ejSi').onclick = () => { for (const p of P.all().filter(p=>p.ejemplo)) P.remove(p.id); toast('Ejemplos borrados'); renderAll(); }; };
+    $('#ejNo').onclick = renderProductos; $('#ejSi').onclick = () => { bit('prod', `Borró ${nEj} productos de ejemplo`); for (const p of P.all().filter(p=>p.ejemplo)) P.remove(p.id); toast('Ejemplos borrados'); renderAll(); }; };
   const q = norm($('#pBuscar').value), cat = $('#pCat').value, f = $('#pFiltro').value;
   let list = P.all().filter(p => enEmp(p.emp) && (!cat || p.categoria === cat) && (!q || norm(p.nombre+' '+(p.codigo||'')).includes(q)) && (f!=='bajo' || P.low(p)) && (f!=='sin' || !p.codigo) && (f!=='neg' || num(p.existencia) < 0)
     && (f!=='margen' || (P.costoRef(p) > 0 && (margenDe(num(p.precio), P.costoRef(p)) ?? 0) < margenObj(p.categoria))));
@@ -1121,7 +1241,10 @@ function importPreview(rows){
   $$('[data-close]', m).forEach(b => b.onclick = closeModal);
   $('#impOk', m).onclick = () => {
     const useEx = $('#impExist', m).checked; const now = new Date().toISOString(); const impEmp = multi() ? empId(radioVal(m,'impEmp')) : 'e1';
+    let cPrecio = 0, cExis = 0; const cambiosDet = [];
     for (const {r, ex} of [...nuevos, ...act]){
+      if (ex && num(ex.precio) !== num(r.precio)){ cPrecio++; cambiosDet.push(`${r.nombre}: ${money(ex.precio)} → ${money(r.precio)}`); }
+      if (ex && useEx && r.existencia !== '' && r3(num(r.existencia)) !== r3(num(ex.existencia))) cExis++;
       const base = ex ? {...ex} : {id: r.codigo && !S.prods.has(safeId(r.codigo)) ? safeId(r.codigo) : 'p'+uid(), fav:false};
       const np = {...base, codigo:r.codigo||base.codigo||'', nombre:r.nombre, categoria:r.categoria||base.categoria||'', unidad:r.unidad, costo:r.costo||num(base.costo), ultCosto:r.costo||P.costoRef(base), precio:r.precio, precioMay:r.precioMay, minMay:r.minMay, minimo:r.minimo, proveedor:r.proveedor||base.proveedor||'', fav: r.fav || !!base.fav, actualizado:now, emp: (multi() && empDeTexto(r.empTxt)) || (ex ? empOf(ex) : impEmp)};
       delete np.ejemplo;
@@ -1129,6 +1252,7 @@ function importPreview(rows){
       P.save(np);
       if ((!ex || useEx) && r.existencia !== '') P.addStock(np.id, r3(num(r.existencia) - exAnt));
     }
+    bit('prod', `Importó Excel de productos: ${nuevos.length} nuevos, ${act.length} actualizados${cPrecio?`, ${cPrecio} cambios de precio`:''}${cExis?`, ${cExis} cambios de existencia`:''}`, {imp: !!(cPrecio || cExis), k: cPrecio ? 'precio' : '', det: cambiosDet.slice(0, 40).join(' · ')});
     closeModal(); toast(`${nuevos.length+act.length} productos importados.`); renderAll();
   };
 }
@@ -1168,14 +1292,19 @@ function renderGastos(){
     const caja = $('#gCaja').checked; const cat = $('#gCat').value; const concepto = $('#gConc').value.trim();
     const emp = multi() ? (radioVal(document, 'gEmp') === 'ambas' ? 'ambas' : empId(radioVal(document, 'gEmp'))) : 'e1';
     if (caja && !salidaCaja(monto, `${cat}${concepto?': '+concepto:''}`, multi() ? emp : undefined)){ toast('Para pagar con efectivo de la caja, primero ábrela.'); return; }
-    saveDoc('gastos', {id:uid(), fecha:$('#gFecha').value || S.hoy, t:new Date().toISOString(), cat, concepto, monto, caja:caja?1:0, emp});
+    const gf = $('#gFecha').value || S.hoy;
+    saveDoc('gastos', {id:uid(), fecha:gf, t:new Date().toISOString(), cat, concepto, monto, caja:caja?1:0, emp});
+    bit('gasto', `Registró gasto de ${cat}${concepto?': '+concepto:''} por ${money(monto)}${caja?' (de la caja)':''}${gf < S.hoy ? ' · con fecha anterior ('+fechaCorta(gf)+')' : ''}`, {imp: gf < S.hoy});
     toast('Gasto guardado'); renderGastos();
   };
 }
 $('#gastosBox').addEventListener('click', e => {
   const b = e.target.closest('[data-gdel]'); if (b){ const id = b.dataset.gdel; $(`[data-gbox="${id}"]`).innerHTML = `<span class="confirmrow"><button class="btn danger solid sm" data-gsi="${id}">Borrar</button><button class="btn sm" data-gno>No</button></span>`; return; }
   if (e.target.closest('[data-gno]')){ renderGastos(); return; }
-  const s = e.target.closest('[data-gsi]'); if (s){ delDoc('gastos', s.dataset.gsi); toast('Gasto borrado'); renderGastos(); }
+  const s = e.target.closest('[data-gsi]'); if (s){ const g = S.gastos.get(s.dataset.gsi); if (!g) return;
+    const borra = motivo => { bit('gasto', `Borró el gasto de ${g.cat}${g.concepto?': '+g.concepto:''} del ${fechaCorta(g.fecha)} por ${money(g.monto)}`, {imp:true, motivo}); delDoc('gastos', g.id); toast('Gasto borrado'); renderGastos(); };
+    if (g.fecha < S.hoy) pedirPin({titulo:'Borrar gasto de un día anterior', texto:`${esc(g.cat)} del ${fechaCorta(g.fecha)} por ${money(g.monto)}.`, motivo:true, pin:false, boton:'Borrar'}).then(r => { if (r) borra(r.motivo); else renderGastos(); });
+    else borra(''); }
 });
 
 /* ================= reportes ================= */
@@ -1354,7 +1483,7 @@ function bindSync(){
     $('#sbErr').textContent = 'Conectando…';
     try { const r = await fn(mail, pass); if (r === 'confirmar'){ $('#sbErr').textContent = 'Te llegó un correo para confirmar la cuenta. Ábrelo y después regresa a "Entrar".'; return; } toast('Conectado. Sincronizando…'); renderAjustes(); }
     catch (e){ const m = String(e && e.message || e); $('#sbErr').textContent = /Invalid login/i.test(m) ? 'Correo o contraseña incorrectos.' : /already registered/i.test(m) ? 'Ese correo ya tiene cuenta: usa "Entrar".' : /confirm/i.test(m) ? 'Falta confirmar el correo: revisa tu bandeja.' : /fetch/i.test(m) ? 'No hay conexión con Supabase. Revisa internet y la URL.' : m; } };
-  if (en) en.onclick = () => go((a,b) => Sync.signIn(a,b));
+  if (en) en.onclick = () => go((a,b) => Sync.signIn(a,b).then(r => { bit('seg', `Conectó este equipo a la cuenta de la tienda (${a})`); return r; }));
   if (cr) cr.onclick = () => go((a,b) => Sync.signUp(a,b));
   const q = $('#sbQuitar'); if (q) q.onclick = () => { Sync.disconnect(); renderAjustes(); };
   const cp = $('#sbCopiar'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(Sync.linkFor()); toast('Enlace copiado'); } catch { toast('Selecciona el enlace y cópialo.'); } };
@@ -1363,7 +1492,7 @@ function bindSync(){
     $('#sbOutBox').innerHTML = `<span class="confirmrow"><button class="btn sm" id="sbSalir1">Cerrar sesión</button><button class="btn danger sm" id="sbSalir2">Cerrar y borrar datos de este equipo</button><button class="btn ghost sm" id="sbSalirNo">No</button></span>`;
     $('#sbSalirNo').onclick = renderAjustes;
     $('#sbSalir1').onclick = async () => { await Sync.signOut(); renderAjustes(); };
-    $('#sbSalir2').onclick = async () => { if (Sync.pending()){ toast(`Aún hay ${Sync.pending()} cambios sin subir. Espera a que se suban.`); return; } await Sync.signOut(); await Store.wipe(); location.reload(); };
+    $('#sbSalir2').onclick = async () => { bit('seg', 'Cerró sesión y borró los datos de este equipo', {imp:true}); await Sync.cycle(); if (Sync.pending()){ toast(`Aún hay ${Sync.pending()} cambios sin subir. Espera a que se suban.`); return; } await Sync.signOut(); await Store.wipe(); location.reload(); };
   };
 }
 function renderAjustes(){
@@ -1407,10 +1536,24 @@ function renderAjustes(){
         <div class="row"><button class="btn primary" id="mgGuardar">Guardar márgenes</button></div>
       </div>
       <div class="card stack">
-        <h3>Modo caja para tu empleada</h3>
-        <p class="muted small">En modo caja solo se ve <b>Vender</b> y <b>Corte de caja</b>: sin costos, compras, gastos ni reportes, y no se pueden cancelar ventas. El corte es "a ciegas": la empleada no ve cuánto debería haber.</p>
-        <label class="field" style="max-width:220px"><span>PIN para salir del modo caja</span><input type="password" id="pinNew" inputmode="numeric" placeholder="${Store.get('config','pin')?'Ya hay uno; escribe otro para cambiarlo':'De 4 a 8 números'}" autocomplete="new-password"></label>
-        <div class="row"><button class="btn" id="pinGuardar">Guardar PIN</button><button class="btn primary" id="modoCajaOn">Poner este equipo en modo caja</button></div>
+        <h3>Candados y modo caja</h3>
+        ${hayPin() ? '' : '<div class="banner bad"><p><b>Aún no hay PIN.</b> Sin PIN cualquiera puede entrar a administración. Ponlo para activar los candados.</p></div>'}
+        <p class="muted small">En <b>modo caja</b> solo se ve <b>Vender</b> y <b>Corte de caja</b> (corte a ciegas). La cajera no ve costos, compras, gastos, inventario ni reportes, y para cancelar una venta necesita tu PIN.</p>
+        <ul class="muted small" style="margin:0 0 0 18px;display:grid;gap:4px">
+          <li>Con PIN puesto, cualquier equipo <b>abre en modo caja</b>, salvo el que marques como tuyo.</li>
+          <li>Si entras con el PIN en la caja, se <b>bloquea sola a los ${BLOQ_MIN} minutos</b> sin uso.</li>
+          <li>Ventas de turnos cerrados y días anteriores, cortes ya hechos: <b>no se pueden cambiar</b>.</li>
+          <li>Borrar compras o gastos de días anteriores pide <b>motivo</b>. Todo queda en <b>Historial</b>.</li>
+          <li>${PIN_MAX} PIN incorrectos seguidos bloquean el PIN ${PIN_ESPERA_MIN} minutos.</li>
+        </ul>
+        <label class="field" style="max-width:240px"><span>PIN del administrador</span><input type="password" id="pinNew" inputmode="numeric" placeholder="${hayPin()?'Ya hay uno; escribe otro para cambiarlo':'De 4 a 8 números'}" autocomplete="new-password"></label>
+        <div class="row"><button class="btn" id="pinGuardar">Guardar PIN</button></div>
+        <div class="stack" style="gap:8px;border-top:1px solid var(--line);padding-top:10px">
+          <label class="field" style="max-width:320px"><span>Nombre de este equipo (sale en el historial)</span><input type="text" id="eqNom" value="${esc(String(ls.get('pos_equipo_nom')||''))}" maxlength="30" placeholder="Ej. Caja 1 o Mac de Cristobal"></label>
+          <label class="switch"><input type="checkbox" id="eqAdminChk" ${eqAdmin()?'checked':''}> Este es el equipo del administrador: abre en administración sin pedir PIN</label>
+          <p class="muted small">No lo marques en la computadora de la caja.</p>
+          <div class="row"><button class="btn primary" id="modoCajaOn">Poner este equipo en modo caja</button></div>
+        </div>
       </div>
       <div class="card stack">
         <h3>Respaldo</h3>
@@ -1420,20 +1563,27 @@ function renderAjustes(){
       </div>
     </div>`;
   bindSync();
-  $('#cfgGuardar').onclick = () => { S.cfg = {...S.cfg, nombre:$('#cfgNombre').value.trim()||'Mi tienda', direccion:$('#cfgDir').value.trim(), telefono:$('#cfgTel').value.trim(), mensaje:$('#cfgMsg').value.trim(), fondo:r2(num($('#cfgFondo').value)), ancho:num($('#cfgAncho').value)}; ls.set('auto_print', $('#cfgAuto').checked || null); saveCfg(); renderHeader(); toast('Datos guardados'); };
+  $('#cfgGuardar').onclick = () => { S.cfg = {...S.cfg, nombre:$('#cfgNombre').value.trim()||'Mi tienda', direccion:$('#cfgDir').value.trim(), telefono:$('#cfgTel').value.trim(), mensaje:$('#cfgMsg').value.trim(), fondo:r2(num($('#cfgFondo').value)), ancho:num($('#cfgAncho').value)}; bit('cfg', 'Cambió los datos de la tienda o del ticket'); ls.set('auto_print', $('#cfgAuto').checked || null); saveCfg(); renderHeader(); toast('Datos guardados'); };
   $('#empMulti').onchange = e => { $('#empCfg').hidden = !e.target.checked; };
   $('#empGuardar').onclick = () => {
     const on = $('#empMulti').checked;
     const empresas = EMP_IDS.map(id => { const o = {...empInfo(id), id}; $$(`[data-emp="${id}"]`).forEach(el => { o[el.dataset.k] = el.dataset.k === 'rfc' ? el.value.trim().toUpperCase() : el.value.trim(); }); if (!o.nombre) o.nombre = id==='e2'?'Empresa 2':'Empresa 1'; return o; });
     const e2 = P.all().filter(p => empOf(p) === 'e2').length;
     if (!on && multi() && e2) toast(`Listo. Mientras esté apagado, todo se vende en un solo ticket. Los ${e2} productos de ${empNom('e2')} conservan su empresa para cuando lo vuelvas a activar.`);
+    bit('cfg', on !== multi() ? (on ? 'Activó dos empresas en un mismo punto de venta' : 'Desactivó dos empresas') : 'Cambió los datos de las empresas', {imp: on !== multi()});
     S.cfg = {...S.cfg, multi:on, empresas}; saveCfg(); if (!on){ S.empF = ''; ls.set('pos_empf', null); }
     if (on || !e2) toast(on ? 'Dos empresas activadas' : 'Guardado');
     renderAll(); renderAjustes();
   };
-  $('#mgGuardar').onclick = () => { const margenes = {}; $$('[data-mgcat]').forEach(el => { if (el.value !== '') margenes[el.dataset.mgcat] = num(el.value); }); S.cfg = {...S.cfg, margen:num($('#mgGen').value)||25, margenes}; saveCfg(); toast('Márgenes guardados'); };
-  $('#pinGuardar').onclick = async () => { const v = $('#pinNew').value.trim(); if (!/^\d{4,8}$/.test(v)){ toast('El PIN debe ser de 4 a 8 números.'); return; } Store.put('config', 'pin', {h: await sha256('mitienda:'+v)}); toast('PIN guardado'); renderAjustes(); };
-  $('#modoCajaOn').onclick = () => { ls.set('pos_modo','caja'); setModo('caja'); toast(Store.get('config','pin') ? 'Este equipo quedó en modo caja' : 'Modo caja activado. Pon un PIN en Ajustes para que no se pueda salir sin él.'); };
+  $('#mgGuardar').onclick = () => { const margenes = {}; $$('[data-mgcat]').forEach(el => { if (el.value !== '') margenes[el.dataset.mgcat] = num(el.value); }); S.cfg = {...S.cfg, margen:num($('#mgGen').value)||25, margenes}; saveCfg(); bit('cfg', `Cambió los márgenes objetivo (general ${S.cfg.margen}%)`); toast('Márgenes guardados'); };
+  $('#pinGuardar').onclick = async () => { const v = $('#pinNew').value.trim(); if (!/^\d{4,8}$/.test(v)){ toast('El PIN debe ser de 4 a 8 números.'); return; }
+    if (hayPin()){ const r = await pedirPin({titulo:'Cambiar PIN', texto:'Escribe el PIN actual para cambiarlo.', accion:'cambiar el PIN'}); if (!r) return; }
+    const habia = hayPin(); desbloqueado = true; Store.put('config', 'pin', {h: await sha256('mitienda:'+v)});
+    bit('seg', habia ? 'Cambió el PIN del administrador' : 'Puso el PIN del administrador (candados activados)', {imp:true});
+    renderTabs(); toast(habia ? 'PIN cambiado' : (eqAdmin() ? 'PIN guardado' : 'PIN guardado. Si este es tu equipo, marca "Este es el equipo del administrador".')); renderAjustes(); };
+  $('#eqNom').onchange = e => { const antes = eqNom(); ls.set('pos_equipo_nom', e.target.value.trim() || null); if (eqNom() !== antes) bit('cfg', `Cambió el nombre del equipo: ${antes} → ${eqNom()}`); toast('Nombre del equipo guardado'); };
+  $('#eqAdminChk').onchange = e => { ls.set('pos_eq_admin', e.target.checked ? 1 : null); bit('seg', e.target.checked ? 'Marcó este equipo como del administrador (abre sin PIN)' : 'Quitó la marca de equipo del administrador', {imp:true}); toast(e.target.checked ? 'Este equipo abrirá sin pedir PIN' : 'Este equipo pedirá PIN para entrar a administración'); };
+  $('#modoCajaOn').onclick = () => { bit('seg', 'Puso el equipo en modo caja', {rol:'admin'}); desbloqueado = false; ls.set('pos_modo','caja'); setModo('caja'); toast(Store.get('config','pin') ? 'Este equipo quedó en modo caja' : 'Modo caja activado. Pon un PIN en Ajustes para que no se pueda salir sin él.'); };
   $('#btnRespaldoJson').onclick = () => { const data = {app:'mitienda', version:APP_VERSION, fecha:new Date().toISOString(), datos:Store.exportAll()}; download(`respaldo-${S.hoy}.json`, new Blob([JSON.stringify(data)], {type:'application/json'})); };
   $('#fileRestore').onchange = async e => {
     const f = e.target.files[0]; e.target.value = ''; if (!f) return;
@@ -1444,7 +1594,9 @@ function renderAjustes(){
       <p>Respaldo del <b>${esc(new Date(data.fecha).toLocaleString('es-MX'))}</b> con ${n} registros.</p><p class="muted small" style="margin-top:8px">Se agregan a lo que ya hay en este equipo; los registros iguales se reemplazan por los del respaldo.</p>
       <div class="modal-f"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="rsOk">Restaurar</button></div>`);
     $$('[data-close]', m).forEach(b => b.onclick = closeModal);
-    $('#rsOk', m).onclick = () => { Store.importAll(data.datos); prodsDirty = true; loadCfg(); closeModal(); toast('Respaldo restaurado'); renderAll(); };
+    $('#rsOk', m).onclick = async () => { closeModal(); const r = await pedirPin({titulo:'Restaurar respaldo', texto:`Respaldo del ${esc(new Date(data.fecha).toLocaleString('es-MX'))} con ${n} registros. Reemplaza los registros iguales.`, motivo:true, accion:'restaurar un respaldo', boton:'Restaurar'}); if (!r) return;
+      bit('seg', `Restauró un respaldo del ${new Date(data.fecha).toLocaleString('es-MX')} (${n} registros)`, {imp:true, motivo:r.motivo});
+      Store.importAll(data.datos); prodsDirty = true; loadCfg(); toast('Respaldo restaurado'); renderAll(); };
   };
   $('#btnRespaldo').onclick = () => {
     const det = [];
@@ -1456,25 +1608,63 @@ function renderAjustes(){
   };
 }
 async function salirModoCaja(){
-  const pin = Store.get('config','pin');
-  if (!pin || !pin.h){ ls.set('pos_modo', null); setModo('admin'); return; }
-  const m = openModal(`<div class="modal-h"><h2>Salir del modo caja</h2><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
-    <label class="field"><span>PIN</span><input type="password" id="pinIn" inputmode="numeric" autofocus autocomplete="off"></label><div class="small" id="pinErr" style="color:var(--bad);margin-top:6px"></div>
-    <div class="modal-f"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="pinOk">Entrar</button></div>`);
-  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
-  const ok = async () => { const h = await sha256('mitienda:'+$('#pinIn',m).value.trim()); if (h === pin.h){ closeModal(); ls.set('pos_modo', null); setModo('admin'); } else { $('#pinErr',m).textContent = 'PIN incorrecto.'; $('#pinIn',m).select(); } };
-  $('#pinOk', m).onclick = ok; m.addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); ok(); } });
+  const r = await pedirPin({titulo:'Entrar a administración', accion:'entrar a administración', boton:'Entrar'}); if (!r) return;
+  desbloqueado = true; ultUso = Date.now(); ls.set('pos_modo', null);
+  setModo('admin');
+  bit('seg', hayPin() ? 'Entró a administración con PIN' : 'Entró a administración (no hay PIN puesto)', {imp: !hayPin()});
+  if (hayPin() && !eqAdmin()) toast(`Se bloqueará sola después de ${BLOQ_MIN} minutos sin uso.`);
+}
+
+/* ================= historial (bitácora) ================= */
+const HK = [['cancel','Ventas canceladas'],['quita','Productos quitados de una venta'],['precio','Cambios de precio o costo'],['ajuste','Ajustes de inventario'],['cortedif','Cortes con diferencia'],['pinmal','PIN incorrecto']];
+function histFiltrados(){
+  const h = S.hist || (S.hist = {r:'7', a:'', e:'', k:'', imp:false});
+  const desde = h.r === 'hoy' ? S.hoy : h.r === 'todo' ? '' : addDays(S.hoy, -(num(h.r) - 1));
+  const enRango = Store.all('bitacora').filter(x => (x.f || '') >= desde).sort((a,b) => (b.t||'').localeCompare(a.t||''));
+  return {h, enRango, list: enRango.filter(x => (!h.a || x.area === h.a) && (!h.e || x.eq === h.e) && (!h.k || x.k === h.k) && (!h.imp || x.imp))};
+}
+const rolTxt = x => x.rol === 'admin' ? 'Administrador' : 'Caja' + (x.aut ? ' (autorizó administrador)' : '');
+function renderHistorial(){
+  const {h, enRango, list} = histFiltrados();
+  const eqs = [...new Map(Store.all('bitacora').map(x => [x.eq, x.eqn || x.eq])).entries()];
+  const opt = (v, l, cur) => `<option value="${esc(v)}" ${v===cur?'selected':''}>${esc(l)}</option>`;
+  const MAX = 400;
+  $('#histBox').innerHTML = `
+    <div class="spread" style="margin-bottom:12px"><div><h2>Historial de cambios</h2><p class="muted small">Todo lo sensible que pasa en cualquier equipo de la tienda. Estos registros no se pueden editar ni borrar.</p></div>
+      <button class="btn" id="histXls">Descargar Excel</button></div>
+    ${hayPin() ? '' : '<div class="banner bad"><p><b>Aún no hay PIN del administrador.</b> Ponlo en Ajustes → Candados y modo caja.</p></div>'}
+    <div class="kpis" style="margin-bottom:14px">${HK.map(([k, l]) => { const n = enRango.filter(x => x.k === k).length; return `<button class="kpi ${h.k===k?'hl':''}" data-hk="${k}" style="text-align:left;cursor:pointer"><div class="lbl">${l}</div><div class="v ${n && k!=='precio' ? 'neg' : ''}">${n}</div></button>`; }).join('')}</div>
+    <div class="row" style="margin-bottom:12px;align-items:flex-end">
+      <label class="field"><span>Periodo</span><select id="hR">${opt('hoy','Hoy',h.r)}${opt('7','Últimos 7 días',h.r)}${opt('30','Últimos 30 días',h.r)}${opt('90','Últimos 90 días',h.r)}${opt('todo','Todo',h.r)}</select></label>
+      <label class="field"><span>Área</span><select id="hA">${opt('','Todas',h.a)}${Object.entries(AREAS).map(([k,l]) => opt(k, l, h.a)).join('')}</select></label>
+      <label class="field"><span>Equipo</span><select id="hE">${opt('','Todos',h.e)}${eqs.map(([k,l]) => opt(k, l, h.e)).join('')}</select></label>
+      <label class="switch"><input type="checkbox" id="hImp" ${h.imp?'checked':''}> Solo lo importante</label>
+      ${h.k ? `<button class="btn ghost sm" id="hKno">Quitar filtro: ${esc(HK.find(x=>x[0]===h.k)[1])} ✕</button>` : ''}
+    </div>
+    ${list.length ? `<div class="tablewrap"><table class="hist"><thead><tr><th>Fecha y hora</th><th>Qué pasó</th><th>Motivo</th></tr></thead><tbody>
+      ${list.slice(0, MAX).map(x => `<tr class="${x.imp?'imp':''}"><td class="mono small" style="white-space:nowrap">${fechaCorta(x.f)}<br>${hhmm(x.t)}</td>
+        <td style="min-width:220px">${esc(x.txt)}${x.det ? `<div class="muted small">${esc(x.det)}</div>` : ''}<div class="muted small" style="margin-top:3px">${esc(AREAS[x.area] || x.area)} · ${esc(x.eqn || x.eq)} · ${esc(rolTxt(x))}</div></td><td class="small" style="min-width:110px">${esc(x.motivo || '')}</td></tr>`).join('')}
+      </tbody></table></div>${list.length > MAX ? `<p class="muted small" style="margin-top:8px">Se muestran los ${MAX} más recientes de ${list.length}. Descarga el Excel para verlos todos.</p>` : ''}`
+      : `<div class="card empty"><strong>Sin registros</strong>No hay movimientos con estos filtros.</div>`}
+    <p class="muted small" style="margin-top:12px">Las filas marcadas en rojo son las importantes: cancelaciones, cambios de precio o existencia, borrados, diferencias en cortes, PIN incorrectos y cambios de seguridad.</p>`;
+  const set = (k, v) => { S.hist[k] = v; renderHistorial(); };
+  $('#hR').onchange = e => set('r', e.target.value); $('#hA').onchange = e => set('a', e.target.value); $('#hE').onchange = e => set('e', e.target.value);
+  $('#hImp').onchange = e => set('imp', e.target.checked);
+  const kn = $('#hKno'); if (kn) kn.onclick = () => set('k', '');
+  $$('[data-hk]').forEach(b => b.onclick = () => set('k', h.k === b.dataset.hk ? '' : b.dataset.hk));
+  $('#histXls').onclick = () => xlsxDownload(`historial-${S.hoy}.xlsx`, [['Historial', list.map(x => ({Fecha:x.f, Hora:hhmm(x.t), Equipo:x.eqn || x.eq, Quien:rolTxt(x), Area:AREAS[x.area] || x.area, 'Que paso':x.txt, Detalle:x.det || '', Motivo:x.motivo || '', Importante:x.imp ? 'Sí' : ''}))]]);
 }
 
 /* ================= vistas y modo ================= */
-const TABS_ADMIN = [['vender','Vender'],['caja','Caja y corte'],['compras','Compras'],['inventario','Inventario'],['productos','Productos'],['gastos','Gastos'],['reportes','Reportes'],['ajustes','Ajustes']];
+const TABS_ADMIN = [['vender','Vender'],['caja','Caja y corte'],['compras','Compras'],['inventario','Inventario'],['productos','Productos'],['gastos','Gastos'],['reportes','Reportes'],['historial','Historial'],['ajustes','Ajustes']];
 const TABS_CAJA = [['vender','Vender'],['caja','Corte de caja']];
 function tabs(){ return admin() ? TABS_ADMIN : TABS_CAJA; }
 function renderTabs(){
   $('#tabs').innerHTML = tabs().map(([v,l]) => `<a href="#${v}" data-v="${v}" ${v===S.view?'aria-current="page"':''}>${l}</a>`).join('');
   $('#modeChip').textContent = admin() ? 'Administración' : 'Caja'; $('#modeChip').className = 'modechip' + (admin()?' adm':'');
-  $('#modeBtnBox').innerHTML = !admin() ? '<button class="btn sm" id="btnSalirCaja">Salir de modo caja</button>' : '';
+  $('#modeBtnBox').innerHTML = !admin() ? '<button class="btn sm" id="btnSalirCaja">Administrador</button>' : hayPin() ? '<button class="btn sm" id="btnBloquear" title="Regresar a modo caja">🔒 Bloquear</button>' : '';
   const sb = $('#btnSalirCaja'); if (sb) sb.onclick = salirModoCaja;
+  const bb = $('#btnBloquear'); if (bb) bb.onclick = () => bloquear(false);
 }
 function setModo(m){
   S.modo = m === 'caja' ? 'caja' : 'admin';
@@ -1513,6 +1703,7 @@ function renderView(force){
   else if (v === 'productos') renderProductos();
   else if (v === 'gastos'){ if (force || !typingIn('#gastosBox')) renderGastos(); }
   else if (v === 'reportes'){ renderVivo(); if (force || !typingIn('#v-reportes')) loadReporte(); }
+  else if (v === 'historial'){ if (force || !typingIn('#histBox')) renderHistorial(); }
   else if (v === 'ajustes'){ if (force || !typingIn('#ajustesBox')) renderAjustes(); }
 }
 let rq = 0;
@@ -1561,8 +1752,12 @@ async function start(){
   const saved = ls.get('pos_carrito');
   if (saved && Array.isArray(saved.cart)){ S.cart = saved.cart; S.mayTicket = !!saved.may; }
   S.draft = ls.get('pos_compra_borrador'); S.conteo = ls.get('pos_conteo');
-  Store.on(coll => { if (coll === 'productos' || coll === 'stock' || coll === '*') prodsDirty = true; if (coll === 'config' || coll === '*') loadCfg(); renderAll(); });
-  S.modo = ls.get('pos_modo') === 'caja' ? 'caja' : 'admin';
+  Store.on(coll => { if (coll === 'productos' || coll === 'stock' || coll === '*') prodsDirty = true; if (coll === 'config' || coll === '*'){ loadCfg();
+      // si llega un PIN (por ejemplo desde otro equipo al sincronizar), este equipo se bloquea
+      if (admin() && debeBloquear()){ setModo('caja'); toast('Hay PIN del administrador: este equipo quedó en modo caja.'); } }
+    renderAll(); });
+  S.modo = (ls.get('pos_modo') === 'caja' || debeBloquear()) ? 'caja' : 'admin';
+  revisarReloj();
   renderTabs();
   const initial = linked ? 'ajustes' : (location.hash.slice(1) || (admin() ? (ls.get('pos_vista') || 'vender') : 'vender'));
   showView(initial);

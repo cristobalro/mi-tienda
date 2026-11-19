@@ -82,8 +82,19 @@ También puedes llenar la **plantilla** (Productos → *Descargar plantilla*).
 | Al cerrar | **Caja y corte** → cuenta el efectivo → *Cerrar turno*. |
 | Cada semana | **Ajustes** → *Respaldo completo (.json)* y guárdalo en tu correo o USB. |
 
-### Modo caja (para la empleada)
-**Ajustes** → pon un **PIN** → *Poner este equipo en modo caja*. Solo verá **Vender** y **Corte de caja** (corte a ciegas, sin ver cuánto debería haber). Para salir: botón *Salir de modo caja* + PIN.
+### Modo caja y candados (para la empleada)
+**Ajustes** → *Candados y modo caja* → pon el **PIN del administrador**. Desde ese momento:
+
+| Candado | Cómo funciona |
+|---|---|
+| Arranque | Todo equipo abre en **modo caja**, salvo el marcado como *Este es el equipo del administrador* (márcalo solo en tu Mac o tu celular). |
+| Entrar a administración | Botón **Administrador** + PIN. En la caja se **bloquea sola a los 5 minutos** sin uso, o con el botón **Bloquear**. |
+| Cancelar ventas | Solo del turno abierto, siempre con **motivo**. La cajera necesita el **PIN** del administrador. |
+| Días anteriores | Ventas de turnos cerrados y cortes ya hechos **no se pueden cambiar**. Borrar compras o gastos de días anteriores pide motivo. |
+| PIN incorrecto | 5 intentos fallidos bloquean el PIN 5 minutos. |
+| Reloj | Si alguien atrasa la fecha u hora de la computadora, la caja se detiene hasta corregirla. |
+
+**Historial** (pestaña nueva): registra quién, en qué equipo y cuándo se hizo cada cosa sensible: cancelaciones, productos quitados de una venta antes de cobrar, cambios de precio y existencia, ajustes de inventario, compras, gastos, entradas y salidas de efectivo, cortes con diferencia, PIN incorrectos y cambios de ajustes. Los registros no se pueden editar ni borrar. Para que tampoco se puedan borrar en el servidor, pega una vez `supabase/bitacora.sql` en Supabase → SQL Editor → **Run**.
 
 ### Dos empresas en un mismo punto de venta
 **Ajustes** → *Dos empresas en un mismo punto de venta* → activa **Manejar dos empresas** y escribe el nombre, nombre corto y RFC de cada una.

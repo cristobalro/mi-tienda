@@ -217,3 +217,9 @@ img{max-width:100%}
 .emp-sel label{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:8px;padding:6px 10px;cursor:pointer;font-weight:600;font-size:.88rem}
 .emp-sel input{accent-color:var(--accent)}
 .tile.t-e1{border-left:4px solid var(--accent)} .tile.t-e2{border-left:4px solid var(--e2)}
+
+/* historial */
+table.hist tr.imp td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
+table.hist tr.imp td{background:color-mix(in srgb,var(--bad-soft) 45%,transparent)}
+button.kpi{font:inherit;color:inherit;border:1px solid var(--line)}
+.kpi .v.neg{color:var(--bad)}
