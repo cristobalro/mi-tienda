@@ -88,6 +88,7 @@ También puedes llenar la **plantilla** (Productos → *Descargar plantilla*).
 | Candado | Cómo funciona |
 |---|---|
 | Arranque | Todo equipo abre en **modo caja**, salvo el marcado como *Este es el equipo del administrador* (márcalo solo en tu Mac o tu celular). |
+| Cambiar precio en la venta | Toca el precio del producto en la venta. El administrador lo cambia directo; en modo caja pide el **PIN**. Se elige si cambia el precio del producto o solo esa venta, y queda en el Historial. |
 | Entrar a administración | Botón **Administrador** + PIN. En la caja se **bloquea sola a los 5 minutos** sin uso, o con el botón **Bloquear**. |
 | Cancelar ventas | Solo del turno abierto, siempre con **motivo**. La cajera necesita el **PIN** del administrador. |
 | Días anteriores | Ventas de turnos cerrados y cortes ya hechos **no se pueden cambiar**. Borrar compras o gastos de días anteriores pide motivo. |
@@ -102,8 +103,8 @@ También puedes llenar la **plantilla** (Productos → *Descargar plantilla*).
 | Qué | Cómo funciona |
 |---|---|
 | Productos | Cada producto es de una empresa (se elige al darlo de alta o con la columna **Empresa** del Excel). Un mismo código de barras solo puede estar en una empresa. |
-| Venta | Si hay productos de las dos, el cliente paga **una sola suma** y salen **dos tickets**, cada uno con el nombre, RFC y folio de su empresa. |
-| Cancelar | Una venta que se cobró junta se cancela completa (los dos tickets). |
+| Venta | Si hay productos de las dos, el cliente paga **una sola suma** y sale **un solo ticket** con el nombre de la empresa 1 (sin RFC). Por dentro se registra cuánto le toca a cada empresa. |
+| Cancelar | Una venta que se cobró junta se cancela completa. |
 | Caja | El cajón es uno solo. El corte muestra cuánto efectivo, tarjeta y transferencia le toca a cada empresa. |
 | Compras | Cada compra es de una empresa; solo deja agregar productos de esa empresa. |
 | Gastos | De una empresa o de las dos (se reparten mitad y mitad). |

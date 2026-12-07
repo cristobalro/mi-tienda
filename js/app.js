@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -244,7 +244,7 @@ function addToCart(p, q){
 let actx = null;
 function beep(){ try { actx = actx || new (window.AudioContext||window.webkitAudioContext)(); const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = 1350; g.gain.value = 0.04; o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.06); } catch {} }
 function cartLines(){
-  return S.cart.map(l => { const p = l.snap || S.prods.get(l.id); if (!p) return null; const {precio, may} = l.snap ? {precio:num(l.snap.precio), may:false} : precioLinea(p, l.q); return { ...l, p, precio, may, imp: r2(precio*l.q), e: multi() ? empOf(p) : 'e1' }; }).filter(Boolean);
+  return S.cart.map(l => { const p = l.snap || S.prods.get(l.id); if (!p) return null; const {precio, may} = l.snap ? {precio:num(l.snap.precio), may:false} : l.pr != null ? {precio:num(l.pr), may:false} : precioLinea(p, l.q); return { ...l, p, precio, may, pe: l.pr != null, imp: r2(precio*l.q), e: multi() ? empOf(p) : 'e1' }; }).filter(Boolean);
 }
 function cartTotal(){ return r2(cartLines().reduce((a,l)=>a+l.imp,0)); }
 function renderCart(){
@@ -253,14 +253,15 @@ function renderCart(){
   if (!L.length) box.innerHTML = `<div class="empty"><strong>Sin productos</strong>Escanea un código o toca un producto para empezar.</div>`;
   else box.innerHTML = L.map((l,i) => `
     <div class="line">
-      <div class="nm">${esc(l.p.nombre)} ${l.may?'<span class="chip acc">mayoreo</span>':''}${l.snap?'<span class="chip warn">sin registrar</span>':''}</div>
-      <div class="tot">${money(l.imp)}</div>
-      <div class="meta">${money(l.precio)}${l.p.unidad==='kg'?'/kg':''} · ${esc(l.p.codigo||'sin código')} ${empChip(l.e)}</div>
+      <div class="nm"><span class="ln">${i+1}</span>${esc(l.p.nombre)} ${l.may?'<span class="chip acc">mayoreo</span>':''}${l.pe?'<span class="chip warn">precio cambiado</span>':''}${l.snap?'<span class="chip warn">sin registrar</span>':''}
+        <div class="meta">${esc(l.p.codigo||'sin código')} ${empChip(l.e)}</div></div>
       <div class="qty">
         ${l.p.unidad==='kg' ? `<button data-gr="${i}" aria-label="Cambiar kilos" style="width:auto;padding:0 8px;font-family:var(--f-mono)">${qtyFmt(l.q,'kg')}</button>`
           : `<button data-dec="${i}" aria-label="Quitar uno">−</button><input type="number" data-q="${i}" value="${l.q}" min="0" step="1" aria-label="Cantidad"><button data-inc="${i}" aria-label="Agregar uno">+</button>`}
-        <button class="x" data-del="${i}" aria-label="Quitar producto">✕</button>
       </div>
+      ${l.snap ? `<span class="pu">${money(l.precio)}</span>` : `<button class="pu" data-pr="${i}" title="Cambiar precio">${money(l.precio)}${l.p.unidad==='kg'?'<small>/kg</small>':''}</button>`}
+      <div class="tot">${money(l.imp)}</div>
+      <button class="x" data-del="${i}" aria-label="Quitar producto">✕</button>
     </div>`).join('');
   const n = L.reduce((a,l)=>a+(l.p.unidad==='kg'?1:l.q),0);
   $('#cartTotal').textContent = money(cartTotal());
@@ -270,13 +271,13 @@ function renderCart(){
   const sub = {}; for (const l of L) sub[l.e] = r2((sub[l.e]||0) + l.imp);
   const ce = $('#cartEmp'), ks = EMP_IDS.filter(id => id in sub);
   ce.hidden = !(multi() && ks.length > 1);
-  if (!ce.hidden) ce.innerHTML = ks.map(id => `<div><span>${empChip(id)} ${esc(empNom(id))}</span><span class="mono">${money(sub[id])}</span></div>`).join('') + `<div class="muted small"><span>Se imprimirán ${ks.length} tickets, uno por empresa</span></div>`;
+  if (!ce.hidden) ce.innerHTML = ks.map(id => `<div><span>${empChip(id)} ${esc(empNom(id))}</span><span class="mono">${money(sub[id])}</span></div>`).join('');
   $('#mayBox').hidden = !admin();
   $('#mayTicket').checked = S.mayTicket;
   $('#btnCobrar').disabled = !L.length;
 }
 function lineaDesc(i){ const l = S.cart[i]; const p = l && (l.snap || S.prods.get(l.id)); if (!p) return null;
-  const pr = l.snap ? num(l.snap.precio) : precioLinea(p, l.q).precio; return {n:p.nombre, q:l.q, u:p.unidad, pr, imp:r2(pr*l.q)}; }
+  const pr = l.snap ? num(l.snap.precio) : l.pr != null ? num(l.pr) : precioLinea(p, l.q).precio; return {n:p.nombre, q:l.q, u:p.unidad, pr, imp:r2(pr*l.q)}; }
 function bitQuita(i, q){ const d = lineaDesc(i); if (!d) return; const qq = q ?? d.q;
   bit('venta', `Quitó ${qtyFmt(qq, d.u)} de "${d.n}" de la venta en curso (${money(r2(d.pr*qq))})`, {k:'quita', imp:!admin()}); }
 $('#lines').addEventListener('click', e => {
@@ -285,6 +286,7 @@ $('#lines').addEventListener('click', e => {
   else if (b.dataset.dec){ const l = S.cart[+b.dataset.dec]; bitQuita(+b.dataset.dec, 1); l.q = Math.max(0, l.q-1); if (!l.q) S.cart.splice(+b.dataset.dec,1); }
   else if (b.dataset.del){ bitQuita(+b.dataset.del); S.cart.splice(+b.dataset.del,1); }
   else if (b.dataset.gr){ const i = +b.dataset.gr; const p = S.prods.get(S.cart[i].id); if (p) granelModal(p, i); return; }
+  else if (b.dataset.pr){ cambiarPrecio(+b.dataset.pr); return; }
   saveCart(); renderCart();
 });
 $('#lines').addEventListener('change', e => {
@@ -294,6 +296,46 @@ $('#lines').addEventListener('change', e => {
   if (!q) S.cart.splice(+i,1); else S.cart[+i].q = q;
   saveCart(); renderCart();
 });
+/* Cambiar el precio de un producto desde la venta: el administrador directo, la caja con PIN */
+async function cambiarPrecio(i){
+  const l = S.cart[i]; const p = l && S.prods.get(l.id); if (!p) return;
+  if (!admin()){
+    const r = await pedirPin({titulo:'Cambiar precio', texto:`Para cambiar el precio de <b>${esc(p.nombre)}</b> se necesita el PIN del administrador.`, accion:'cambiar un precio en la caja', boton:'Continuar'});
+    if (!r) return;
+  }
+  const ant = l.pr != null ? num(l.pr) : precioLinea(p, l.q).precio;
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">Cambiar precio</div><h2>${esc(p.nombre)}</h2><div class="muted small">Precio actual ${money(num(p.precio))}${p.unidad==='kg'?' por kilo':''}${num(p.precioMay)>0?' · mayoreo '+money(num(p.precioMay)):''}</div></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div class="stack">
+      <label class="field"><span>Nuevo precio${p.unidad==='kg'?' por kilo':''}</span><input type="number" id="npPrecio" min="0" step="any" inputmode="decimal" value="${ant}" style="font-size:1.4rem;font-family:var(--f-mono)"></label>
+      <div class="stack" style="gap:6px" role="radiogroup">
+        <label class="switch"><input type="radio" name="npAlc" value="prod" checked> Cambiar el precio del producto (de aquí en adelante)</label>
+        <label class="switch"><input type="radio" name="npAlc" value="venta"> Solo en esta venta</label>
+      </div>
+      <div class="small muted" id="npInfo"></div>
+    </div>
+    <div class="modal-f"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="npOk">Guardar precio</button></div>`);
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  const inp = $('#npPrecio', m); setTimeout(() => { inp.focus(); inp.select(); }, 30);
+  const info = () => { const v = num(inp.value), c = P.costoRef(p); $('#npInfo', m).innerHTML = v > 0 && c > 0 ? `Costo ${money(c)} · ${v < c ? '<b style="color:var(--bad)">por debajo del costo</b>' : 'margen '+Math.round((v-c)/v*100)+'%'}` : ''; };
+  inp.oninput = info; info();
+  const ok = () => {
+    const v = r2(num(inp.value)); if (!(v > 0)){ inp.focus(); return; }
+    const soloVenta = radioVal(m, 'npAlc') === 'venta';
+    const quien = admin() ? '' : ' (autorizado con PIN en la caja)';
+    if (soloVenta){
+      S.cart[i].pr = v;
+      bit('venta', `Cambió el precio de "${p.nombre}" solo en la venta en curso: ${money(ant)} → ${money(v)}${quien}`, {imp:true, k:'precio', ...(admin()?{}:{aut:'admin (PIN)'})});
+    } else {
+      const ex = S.prods.get(p.id); const np = {...ex, precio:v, actualizado:new Date().toISOString()};
+      P.save(np); delete S.cart[i].pr;
+      bit('prod', `Cambió el precio de "${p.nombre}" desde la caja: ${money(num(ex.precio))} → ${money(v)}${quien}`, {imp:true, k:'precio', ...(admin()?{}:{aut:'admin (PIN)'})});
+    }
+    closeModal(); saveCart(); renderCart(); if (!soloVenta) renderAll(); toast('Precio actualizado'); focusScan();
+  };
+  $('#npOk', m).onclick = ok;
+  m.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.tagName !== 'BUTTON'){ e.preventDefault(); ok(); } });
+}
 $('#mayTicket').addEventListener('change', e => { S.mayTicket = e.target.checked; saveCart(); renderCart(); });
 $('#btnVaciar').addEventListener('click', () => { if (!S.cart.length) return;
   bit('venta', `Vació la venta en curso: ${S.cart.length} productos por ${money(cartTotal())}`, {k:'quita', imp:!admin()}); S.cart = []; S.mayTicket = false; saveCart(); renderCart(); focusScan(); });
@@ -536,51 +578,51 @@ const grupoDe = t => t.g ? todayTicketsOf(t.fecha).filter(x => x.g === t.g) : [t
 const todayTicketsOf = f => ticketsDe(f || S.hoy, f || S.hoy);
 function exitoModal(tk){
   const v = ventaPago(tk);
-  const etiqueta = tk.length > 1 ? `Venta registrada · ${tk.length} tickets` : `Venta ${tk[0].f} registrada`;
+  const etiqueta = `Venta ${numVenta(tk[0])} registrada`;
   const m = openModal(`
     <div class="stack" style="text-align:center;align-items:center">
       <span class="chip ok">${etiqueta}</span>
       <div class="lbl" style="margin-top:6px">${v.pago==='efectivo'?'Cambio':'Pagado con '+v.pago}</div>
       <div class="bigtotal">${money(v.pago==='efectivo'?v.cam:v.total)}</div>
       <div class="muted small">Total ${money(v.total)}${v.pago==='efectivo'?' · recibido '+money(v.rec):''}</div>
-      ${tk.length > 1 ? `<div class="small">${tk.map(t => `${empChip(t.e)} folio ${t.f} · ${money(t.total)}`).join('<br>')}</div>` : ''}
     </div>
-    <div class="modal-f" style="justify-content:center"><button class="btn" id="verTk">Ver ticket${tk.length>1?'s':''}</button><button class="btn" id="impTk">Imprimir</button><button class="btn primary big" id="nueva" autofocus>Nueva venta</button></div>`);
+    <div class="modal-f" style="justify-content:center"><button class="btn" id="verTk">Ver ticket</button><button class="btn" id="impTk">Imprimir</button><button class="btn primary big" id="nueva" autofocus>Nueva venta</button></div>`);
   $('#nueva', m).onclick = closeModal;
   $('#verTk', m).onclick = () => ticketModal(tk);
   $('#impTk', m).onclick = () => imprimirTicket(tk);
 }
-function ticketTexto(t){
+/* Número de venta del día (en dos empresas una venta puede ser 2 tickets internos) */
+function numVenta(t){
+  if (!multi()) return t.f;
+  const tk = todayTicketsOf(t.fecha).slice().sort((a,b) => String(a.t).localeCompare(String(b.t)));
+  const keys = []; for (const x of tk){ const k = x.g || x.id; if (!keys.includes(k)) keys.push(k); }
+  const n = keys.indexOf(t.g || t.id); return n < 0 ? t.f : n + 1;
+}
+/* Texto del ticket impreso. Con dos empresas se imprime UNO solo, con el nombre de la empresa 1 */
+function ticketTexto(tk){
+  tk = Array.isArray(tk) ? tk : [tk]; const t = tk[0];
   const W_ = num(S.cfg.ancho) >= 40 ? 42 : 32, line = '-'.repeat(W_);
   const center = s => { s = String(s); const p = Math.max(0, Math.floor((W_-s.length)/2)); return ' '.repeat(p)+s; };
   const lr = (a,b) => { a = String(a); b = String(b); const sp = Math.max(1, W_ - a.length - b.length); return a + ' '.repeat(sp) + b; };
   const d = new Date(t.t);
   const out = [];
   if (multi()){
-    // encabezado con los datos de la empresa dueña de estos productos
-    const e = empInfo(empId(t.e));
-    out.push(center(e.nombre));
-    if (e.rfc) out.push(center('RFC '+e.rfc));
+    const e = empInfo('e1');
+    out.push(center(e.nombre || S.cfg.nombre || 'Mi tienda'));
     const dir = e.direccion || S.cfg.direccion, tel = e.telefono || S.cfg.telefono;
     if (dir) out.push(center(dir));
     if (tel) out.push(center('Tel. '+tel));
-    if (S.cfg.nombre && norm(S.cfg.nombre) !== norm(e.nombre)) out.push(center(S.cfg.nombre));
   } else {
     out.push(center(S.cfg.nombre||'Mi tienda'));
     if (S.cfg.direccion) out.push(center(S.cfg.direccion));
     if (S.cfg.telefono) out.push(center('Tel. '+S.cfg.telefono));
   }
-  out.push(line, lr(`Folio ${t.f}`, `${d.toLocaleDateString('es-MX')} ${hhmm(t.t)}`), line);
-  for (const i of t.items){ out.push(i.n.slice(0,W_)); out.push(lr(`  ${qtyFmt(i.q,i.u)} x ${money(i.pr)}`, money(i.imp))); }
-  if (t.g){
-    out.push(line, lr('TOTAL DE ESTE TICKET', money(t.total)), line);
-    out.push(center(`Su compra va en ${t.gn} tickets`), lr('TOTAL DE SU COMPRA', money(t.gt)), lr(`Pago (${t.pago})`, money(t.grec)));
-    if (t.pago === 'efectivo') out.push(lr('Cambio', money(t.gcam)));
-  } else {
-    out.push(line, lr('TOTAL', money(t.total)), lr(`Pago (${t.pago})`, money(t.rec)));
-    if (t.pago === 'efectivo') out.push(lr('Cambio', money(t.cam)));
-  }
-  if (t.x) out.push(line, center('*** CANCELADO ***'));
+  out.push(line, lr(`Folio ${numVenta(t)}`, `${d.toLocaleDateString('es-MX')} ${hhmm(t.t)}`), line);
+  for (const i of tk.flatMap(x => x.items)){ out.push(i.n.slice(0,W_)); out.push(lr(`  ${qtyFmt(i.q,i.u)} x ${money(i.pr)}`, money(i.imp))); }
+  const v = ventaPago(tk);
+  out.push(line, lr('TOTAL', money(v.total)), lr(`Pago (${v.pago})`, money(v.rec)));
+  if (v.pago === 'efectivo') out.push(lr('Cambio', money(v.cam)));
+  if (tk.some(x => x.x)) out.push(line, center('*** CANCELADO ***'));
   out.push(line, center(S.cfg.mensaje||''));
   return out.join('\n');
 }
@@ -588,7 +630,7 @@ function imprimirTicket(tk){
   tk = Array.isArray(tk) ? tk : [tk];
   const ancho = num(S.cfg.ancho) >= 40 ? 80 : 58;
   // cada ticket en su propia hoja: las impresoras de rollo cortan entre uno y otro
-  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Ticket ${tk.map(t=>t.f).join(' y ')}</title><style>@page{size:${ancho}mm auto;margin:2mm}body{font:12px/1.35 Consolas,"Courier New",monospace;margin:0;width:${ancho-6}mm;color:#000}pre{white-space:pre-wrap;margin:0;font:inherit}pre+pre{break-before:page;page-break-before:always}</style></head><body>${tk.map(t => `<pre>${esc(ticketTexto(t))}</pre>`).join('')}</body></html>`;
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Ticket ${numVenta(tk[0])}</title><style>@page{size:${ancho}mm auto;margin:2mm}body{font:${num(S.cfg.tkLetra)||9.5}px/1.3 Consolas,"Courier New",monospace;margin:0;width:${ancho-6}mm;color:#000}pre{white-space:pre-wrap;margin:0;font:inherit}</style></head><body><pre>${esc(ticketTexto(tk))}</pre></body></html>`;
   const f = document.createElement('iframe'); f.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0';
   document.body.appendChild(f);
   const d = f.contentWindow.document; d.open(); d.write(html); d.close();
@@ -597,8 +639,9 @@ function imprimirTicket(tk){
 function ticketModal(tk){
   tk = Array.isArray(tk) ? tk : [tk];
   const m = openModal(`
-    <div class="modal-h"><h2>${tk.length>1?'Tickets '+tk.map(t=>t.f).join(' y '):'Ticket '+tk[0].f}</h2><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
-    ${tk.map(t => `${tk.length>1?`<div style="margin:8px 0 4px">${empChip(t.e)}</div>`:''}<div class="receipt">${esc(ticketTexto(t))}</div>`).join('')}
+    <div class="modal-h"><h2>Ticket ${numVenta(tk[0])}</h2><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div class="receipt">${esc(ticketTexto(tk))}</div>
+    ${tk.length > 1 && admin() ? `<div class="small muted" style="margin-top:8px">Interno: ${tk.map(t => `${empChip(t.e)} folio ${t.f} · ${money(t.total)}`).join(' &nbsp; ')}</div>` : ''}
     <div class="modal-f"><button class="btn" id="dlTk">Imprimir</button><button class="btn primary" data-close>Listo</button></div>`);
   $$('[data-close]', m).forEach(b => b.onclick = closeModal);
   $('#dlTk', m).onclick = () => imprimirTicket(tk);
@@ -1509,13 +1552,14 @@ function renderAjustes(){
         <div class="fgrid">
           <label class="field"><span>Fondo de caja normal</span><input type="number" id="cfgFondo" min="0" step="any" value="${num(S.cfg.fondo)}"></label>
           <label class="field"><span>Impresora de tickets</span><select id="cfgAncho"><option value="32" ${num(S.cfg.ancho)<40?'selected':''}>58 mm</option><option value="42" ${num(S.cfg.ancho)>=40?'selected':''}>80 mm</option></select></label>
+          <label class="field"><span>Letra del ticket</span><select id="cfgLetra">${[['8.5','Muy chica'],['9.5','Chica'],['11','Mediana'],['12','Grande (anterior)']].map(([v,t])=>`<option value="${v}" ${String(num(S.cfg.tkLetra)||9.5)===v?'selected':''}>${t}</option>`).join('')}</select></label>
         </div>
         <label class="switch"><input type="checkbox" id="cfgAuto" ${ls.get('auto_print')?'checked':''}> Imprimir el ticket al cobrar (en este equipo)</label>
         <div class="row"><button class="btn primary" id="cfgGuardar">Guardar</button></div>
       </div>
       <div class="card stack">
         <h3>Dos empresas en un mismo punto de venta</h3>
-        <p class="muted small">Cada producto se asigna a una empresa y su inventario es independiente. Si en una venta hay productos de las dos, el cliente paga una sola suma y salen <b>dos tickets</b>, uno por empresa con su propio folio. Compras, gastos y reportes se pueden ver por empresa o juntos.</p>
+        <p class="muted small">Cada producto se asigna a una empresa y su inventario es independiente. Si en una venta hay productos de las dos, el cliente paga una sola suma y sale <b>un solo ticket</b> con el nombre de la empresa 1. Por dentro, cada empresa lleva sus ventas e inventario por separado. Compras, gastos y reportes se pueden ver por empresa o juntos.</p>
         <label class="switch"><input type="checkbox" id="empMulti" ${multi()?'checked':''}> Manejar dos empresas</label>
         <div id="empCfg" class="stack" ${multi()?'':'hidden'}>
           ${EMP_IDS.map(id => { const e = empInfo(id); return `<div class="stack" style="gap:8px;border-top:1px solid var(--line);padding-top:10px"><div>${empChip(id) || `<span class="chip ${id}">${esc(e.nombre)}</span>`}</div>
@@ -1563,7 +1607,7 @@ function renderAjustes(){
       </div>
     </div>`;
   bindSync();
-  $('#cfgGuardar').onclick = () => { S.cfg = {...S.cfg, nombre:$('#cfgNombre').value.trim()||'Mi tienda', direccion:$('#cfgDir').value.trim(), telefono:$('#cfgTel').value.trim(), mensaje:$('#cfgMsg').value.trim(), fondo:r2(num($('#cfgFondo').value)), ancho:num($('#cfgAncho').value)}; bit('cfg', 'Cambió los datos de la tienda o del ticket'); ls.set('auto_print', $('#cfgAuto').checked || null); saveCfg(); renderHeader(); toast('Datos guardados'); };
+  $('#cfgGuardar').onclick = () => { S.cfg = {...S.cfg, nombre:$('#cfgNombre').value.trim()||'Mi tienda', direccion:$('#cfgDir').value.trim(), telefono:$('#cfgTel').value.trim(), mensaje:$('#cfgMsg').value.trim(), fondo:r2(num($('#cfgFondo').value)), ancho:num($('#cfgAncho').value), tkLetra:num($('#cfgLetra').value)}; bit('cfg', 'Cambió los datos de la tienda o del ticket'); ls.set('auto_print', $('#cfgAuto').checked || null); saveCfg(); renderHeader(); toast('Datos guardados'); };
   $('#empMulti').onchange = e => { $('#empCfg').hidden = !e.target.checked; };
   $('#empGuardar').onclick = () => {
     const on = $('#empMulti').checked;
