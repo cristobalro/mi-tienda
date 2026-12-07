@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -1329,7 +1329,7 @@ function renderInventario(){
           <div class="row"><button class="btn primary" id="ajGuardar">Guardar ajuste</button></div>
         </div>
         <div class="card stack">
-          <div class="spread"><h3>Por resurtir</h3><button class="btn sm" id="btnPedido">Descargar lista de pedido</button></div>
+          <div class="spread"><div><h3>Por resurtir</h3>${low.length?`<p class="muted small" style="margin-top:4px">Pedido sugerido: <b>${money(low.reduce((a,p)=>a+Math.max(0, Math.ceil(num(p.minimo)*2-num(p.existencia)))*P.costoRef(p),0))}</b> a último costo</p>`:''}</div><button class="btn sm" id="btnPedido">Descargar lista de pedido</button></div>
           ${!low.length ? `<p class="muted small">Nada por resurtir. Pon el "mínimo" a cada producto para que aparezca aquí cuando se esté acabando.</p>`
             : `<div class="tablewrap" style="max-height:340px;overflow:auto"><table><thead><tr><th>Producto</th><th>Proveedor</th><th class="r">Hay</th><th class="r">Mínimo</th></tr></thead><tbody>${low.map(p=>`<tr><td>${esc(p.nombre)} ${empChip(p.emp)}</td><td>${esc(p.proveedor||'—')}</td><td class="r"><span class="chip ${num(p.existencia)<=0?'bad':'warn'}">${qtyFmt(num(p.existencia),p.unidad)}</span></td><td class="r num">${num(p.minimo)}</td></tr>`).join('')}</tbody></table></div>`}
         </div>
@@ -1352,7 +1352,50 @@ function renderInventario(){
     if ($('#ajQ').value === ''){ $('#ajQ').focus(); return; }
     ajustar(p, r3(num($('#ajQ').value)), $('#ajMot').value); S.selAj = null; toast('Ajuste guardado'); renderInventario();
   };
-  $('#btnPedido').onclick = () => xlsxDownload(`pedido-${S.hoy}.xlsx`, [['Pedido', low.map(p=>({...(multi()?{Empresa:empNom(empOf(p))}:{}), Proveedor:p.proveedor||'', Producto:p.nombre, Codigo:p.codigo||'', Hay:num(p.existencia), Minimo:num(p.minimo), 'Pedir (sugerido)':Math.max(0, Math.ceil(num(p.minimo)*2-num(p.existencia))), 'Último costo':P.costoRef(p)}))]]);
+  $('#btnPedido').onclick = () => pedidoExcel(low);
+}
+/* Lista de pedido: monto por artículo con la cantidad sugerida y resumen por proveedor.
+   Con fórmulas: si cambias la cantidad o el costo en Excel, los totales se recalculan. */
+function pedidoExcel(low){
+  if (!window.XLSX){ toast('No cargó el módulo de Excel.'); return; }
+  if (!low.length){ toast('No hay productos por resurtir.'); return; }
+  const X = XLSX.utils, mu = multi();
+  const rows = low.map(p => ({emp: mu ? empNom(empOf(p)) : null, prov: (p.proveedor||'').trim() || 'Sin proveedor', n:p.nombre, c:p.codigo||'', u:p.unidad==='kg'?'kg':'pza',
+    hay:num(p.existencia), min:num(p.minimo), pedir:Math.max(0, Math.ceil(num(p.minimo)*2-num(p.existencia))), costo:r2(P.costoRef(p))}))
+    .sort((a,b) => a.prov.localeCompare(b.prov,'es') || a.n.localeCompare(b.n,'es'));
+  const head = [...(mu?['Empresa']:[]), 'Proveedor','Producto','Código','Unidad','Hay','Mínimo','Pedir (sugerido)','Último costo','Monto a invertir'];
+  const off = mu ? 1 : 0, L = i => X.encode_col(i + off);   // columnas: Proveedor=B/A …
+  const cP = L(0), cQ = L(6), cC = L(7), cM = L(8);
+  const ws = X.aoa_to_sheet([head]);
+  const money_ = '"$"#,##0.00';
+  rows.forEach((r, i) => {
+    const R = i + 2;
+    X.sheet_add_aoa(ws, [[...(mu?[r.emp]:[]), r.prov, r.n, r.c, r.u, r.hay, r.min, r.pedir, r.costo]], {origin:`A${R}`});
+    ws[`${cM}${R}`] = {t:'n', v:r2(r.pedir*r.costo), f:`${cQ}${R}*${cC}${R}`, z:money_};
+    ws[`${cC}${R}`].z = money_;
+  });
+  const last = rows.length + 1, rng = `${cP}2:${cP}${last}`, rngM = `${cM}2:${cM}${last}`;
+  let R = last + 2;
+  const put = (col, row, cell) => { ws[`${col}${row}`] = cell; };
+  put(cP, R, {t:'s', v:'RESUMEN POR PROVEEDOR'}); put(L(1), R, {t:'s', v:'Productos'}); put(cM, R, {t:'s', v:'Dinero necesario'}); R++;
+  const provs = [...new Set(rows.map(r => r.prov))];
+  const r0 = R;
+  for (const pv of provs){
+    const its = rows.filter(r => r.prov === pv);
+    put(cP, R, {t:'s', v:pv});
+    put(L(1), R, {t:'n', v:its.length, f:`COUNTIF(${rng},${cP}${R})`});
+    put(cM, R, {t:'n', v:r2(its.reduce((a,r)=>a+r.pedir*r.costo,0)), f:`SUMIF(${rng},${cP}${R},${rngM})`, z:money_});
+    R++;
+  }
+  put(cP, R, {t:'s', v:'TOTAL GENERAL'});
+  put(L(1), R, {t:'n', v:rows.length, f:`SUM(${L(1)}${r0}:${L(1)}${R-1})`});
+  put(cM, R, {t:'n', v:r2(rows.reduce((a,r)=>a+r.pedir*r.costo,0)), f:`SUM(${cM}${r0}:${cM}${R-1})`, z:money_});
+  ws['!ref'] = `A1:${cM}${R}`;
+  ws['!cols'] = [...(mu?[{wch:14}]:[]), {wch:24},{wch:36},{wch:16},{wch:8},{wch:8},{wch:9},{wch:16},{wch:13},{wch:17}];
+  ws['!autofilter'] = {ref:`A1:${cM}${last}`};
+  const wb = X.book_new(); X.book_append_sheet(wb, ws, 'Pedido');
+  const buf = XLSX.write(wb, {bookType:'xlsx', type:'array'});
+  download(`pedido-${S.hoy}.xlsx`, new Blob([buf], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
 }
 function ajustar(p, real, motivo){
   const antes = num(p.existencia);
