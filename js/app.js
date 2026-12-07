@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.3.1';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -309,8 +309,8 @@ async function cambiarPrecio(i){
     <div class="stack">
       <label class="field"><span>Nuevo precio${p.unidad==='kg'?' por kilo':''}</span><input type="number" id="npPrecio" min="0" step="any" inputmode="decimal" value="${ant}" style="font-size:1.4rem;font-family:var(--f-mono)"></label>
       <div class="stack" style="gap:6px" role="radiogroup">
-        <label class="switch"><input type="radio" name="npAlc" value="prod" checked> Cambiar el precio del producto (de aquí en adelante)</label>
-        <label class="switch"><input type="radio" name="npAlc" value="venta"> Solo en esta venta</label>
+        <label class="switch"><input type="radio" name="npAlc" value="venta" checked> Solo en esta venta</label>
+        <label class="switch"><input type="radio" name="npAlc" value="prod"> Cambiar también el precio del producto (de aquí en adelante)</label>
       </div>
       <div class="small muted" id="npInfo"></div>
     </div>

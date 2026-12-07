@@ -88,7 +88,7 @@ También puedes llenar la **plantilla** (Productos → *Descargar plantilla*).
 | Candado | Cómo funciona |
 |---|---|
 | Arranque | Todo equipo abre en **modo caja**, salvo el marcado como *Este es el equipo del administrador* (márcalo solo en tu Mac o tu celular). |
-| Cambiar precio en la venta | Toca el precio del producto en la venta. El administrador lo cambia directo; en modo caja pide el **PIN**. Se elige si cambia el precio del producto o solo esa venta, y queda en el Historial. |
+| Cambiar precio en la venta | Toca el precio del producto en la venta. El administrador lo cambia directo; en modo caja pide el **PIN**. Por omisión cambia solo esa venta; opcionalmente también el precio del producto, y queda en el Historial. |
 | Entrar a administración | Botón **Administrador** + PIN. En la caja se **bloquea sola a los 5 minutos** sin uso, o con el botón **Bloquear**. |
 | Cancelar ventas | Solo del turno abierto, siempre con **motivo**. La cajera necesita el **PIN** del administrador. |
 | Días anteriores | Ventas de turnos cerrados y cortes ya hechos **no se pueden cambiar**. Borrar compras o gastos de días anteriores pide motivo. |
