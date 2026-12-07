@@ -83,6 +83,14 @@ También puedes llenar la **plantilla** (Productos → *Descargar plantilla*).
 | Revisar un corte | **Caja y corte** → *Reporte de corte* → elige el día → **Ver reporte**. Muestra cuadre de caja, ventas, gastos, entradas y salidas, utilidad bruta y neta, márgenes, ticket promedio, ventas por hora, por categoría y por empresa, lo más vendido y alertas. Se descarga en Excel o se imprime. |
 | Cada semana | **Ajustes** → *Respaldo completo (.json)* y guárdalo en tu correo o USB. |
 
+### Piezas sueltas (cigarros) y productos preparados (sopas)
+| Qué | Cómo |
+|---|---|
+| Vender suelto lo que llega en caja | **Productos** → edita la cajetilla/caja → marca *Se abre en piezas sueltas* → piezas que trae (ej. 20) → elige el producto suelto o crea uno nuevo con su nombre y precio. El costo de cada pieza se calcula solo (costo de la caja ÷ piezas). |
+| Abrir cajas | **Inventario** → *Abrir cajas en piezas sueltas* → cantidad → **Abrir**. Al vender, si ya no hay sueltas, el sistema abre **una** caja automáticamente y lo anota en el Historial. |
+| Producto preparado | **Productos** → nuevo → marca *Producto preparado* → agrega ingredientes con su cantidad (medio limón = 0.5; si se vende por kilo, pon kilos: 0.03) y otros costos (agua, hechura, desechables). Ve el costo total, escribe el margen y pulsa **Calcular precio**. |
+| Al vender un preparado | No tiene existencia propia: se descuentan sus ingredientes. En la caja muestra cuántos alcanzan con lo que hay. Si se cancela la venta, los ingredientes regresan. |
+
 ### Modo caja y candados (para la empleada)
 **Ajustes** → *Candados y modo caja* → pon el **PIN del administrador**. Desde ese momento:
 

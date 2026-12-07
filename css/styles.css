@@ -237,3 +237,5 @@ table.hist tr.imp td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
 table.hist tr.imp td{background:color-mix(in srgb,var(--bad-soft) 45%,transparent)}
 button.kpi{font:inherit;color:inherit;border:1px solid var(--line)}
 .kpi .v.neg{color:var(--bad)}
+.pf-sec{border:1px dashed var(--line);border-radius:var(--r);padding:10px 12px;gap:10px}
+.pf-sec[hidden],#pf_recBox[hidden],#pf_abreBox[hidden],#pf_exBox[hidden],#pf_abrePrBox[hidden],#pf_abreNomBox[hidden]{display:none}
