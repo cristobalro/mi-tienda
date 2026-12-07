@@ -86,8 +86,9 @@ También puedes llenar la **plantilla** (Productos → *Descargar plantilla*).
 ### Piezas sueltas (cigarros) y productos preparados (sopas)
 | Qué | Cómo |
 |---|---|
-| Vender suelto lo que llega en caja | **Productos** → edita la cajetilla/caja → marca *Se abre en piezas sueltas* → piezas que trae (ej. 20) → elige el producto suelto o crea uno nuevo con su nombre y precio. El costo de cada pieza se calcula solo (costo de la caja ÷ piezas). |
+| Vender suelto lo que llega en caja | **Productos** → edita la cajetilla/caja → marca *Se abre en piezas sueltas* → piezas que trae (ej. 20) → elige el producto suelto o crea uno nuevo → pon el **precio de venta por pieza suelta** (tú lo decides; el sistema solo calcula el *costo* por pieza = costo de la caja ÷ piezas, y te muestra cuánto ganas). |
 | Abrir cajas | **Inventario** → *Abrir cajas en piezas sueltas* → cantidad → **Abrir**. Al vender, si ya no hay sueltas, el sistema abre **una** caja automáticamente y lo anota en el Historial. |
+| Subió el costo de la caja | Al guardar una compra (o abrir cajas) con un costo de caja mayor al que tenías cuando fijaste el precio suelto, aparece **¿Subir el precio de las piezas sueltas?** con un precio sugerido que conserva tu margen (redondeado a 50 ¢). Puedes **Aplicar**, **Mantener precios** o dejarlo para **Después** (queda un aviso en *Inventario → Abrir cajas*). |
 | Producto preparado | **Productos** → nuevo → marca *Producto preparado* → agrega ingredientes con su cantidad (medio limón = 0.5; si se vende por kilo, pon kilos: 0.03) y otros costos (agua, hechura, desechables). Ve el costo total, escribe el margen y pulsa **Calcular precio**. |
 | Al vender un preparado | No tiene existencia propia: se descuentan sus ingredientes. En la caja muestra cuántos alcanzan con lo que hay. Si se cancela la venta, los ingredientes regresan. |
 

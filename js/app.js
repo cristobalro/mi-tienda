@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.5.1';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -202,6 +202,29 @@ function desarmar(box, k=1, auto=false){
   editDia(d => { d.conv = [...(d.conv||[]), {id:uid(), t:new Date().toISOString(), b:box.id, bn:box.nombre, s:s.id, sn:s.nombre, k, n, cu, e:empOf(box), auto:auto?1:0}]; });
   bit('inv', `Abrió ${k} × "${box.nombre}" en ${qtyFmt(pzas, s.unidad)} de "${s.nombre}" (${money(cu)} por pieza)${auto?' · automático al vender':''}`);
   return k;
+}
+/* Cajas cuyo costo subió desde que se fijó el precio de la pieza suelta */
+function sueltosPorSubir(){ return P.all().filter(b => b.abre && S.prods.get(b.abre.p) && num(b.abre.cRef) > 0 && P.costoRef(b) > num(b.abre.cRef) + 0.005); }
+function precioSugSuelto(b){ const sp = S.prods.get(b.abre.p); return Math.ceil(num(sp.precio) * P.costoRef(b) / num(b.abre.cRef) * 2) / 2; }
+function sugerirSueltos(list){
+  list = (list || sueltosPorSubir()).filter(b => b && b.abre && S.prods.get(b.abre.p) && num(b.abre.cRef) > 0 && P.costoRef(b) > num(b.abre.cRef) + 0.005);
+  if (!list.length || !admin()) return false;
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">Subió el costo</div><h2>¿Subir el precio de las piezas sueltas?</h2><div class="muted small">El costo de ${list.length>1?'estas cajas':'esta caja'} subió desde que pusiste el precio de la pieza suelta. El precio sugerido conserva tu margen.</div></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div class="tablewrap"><table><thead><tr><th>Producto suelto</th><th class="r">Costo de la caja</th><th class="r">Precio actual</th><th class="r">Nuevo precio</th></tr></thead><tbody>
+      ${list.map(b => { const sp = S.prods.get(b.abre.p), a = num(b.abre.cRef), c = P.costoRef(b), n = num(b.abre.n); return `<tr><td><b>${esc(sp.nombre)}</b><div class="muted small">${n} por ${esc(b.nombre)}</div></td>
+        <td class="r num">${money(a)} → <b>${money(c)}</b><div class="small" style="color:var(--bad)">+${Math.round((c/a-1)*100)}% · ${money(c/n)} por pieza</div></td><td class="r num">${money(sp.precio)}<div class="muted small">margen ahora ${pct(margenDe(num(sp.precio), c/n))}</div></td>
+        <td class="r"><input type="number" data-sug="${esc(b.id)}" value="${precioSugSuelto(b)}" min="0" step="any" inputmode="decimal" style="width:96px;text-align:right"></td></tr>`; }).join('')}
+    </tbody></table></div>
+    <div class="modal-f"><button class="btn" data-close>Después</button><button class="btn" id="sgMant">Mantener precios</button><button class="btn primary" id="sgOk">Aplicar nuevos precios</button></div>`, {wide:true});
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  const fija = b => P.save({...b, abre:{...b.abre, cRef:P.costoRef(b)}});
+  $('#sgMant', m).onclick = () => { for (const b of list){ fija(b); bit('prod', `Mantuvo el precio de "${S.prods.get(b.abre.p)?.nombre}" aunque la caja subió a ${money(P.costoRef(b))}`); } closeModal(); toast('Precios sin cambio'); renderAll(); };
+  $('#sgOk', m).onclick = () => { for (const b of list){ const sp = S.prods.get(b.abre.p), v = r2(num($(`[data-sug="${CSS.escape(b.id)}"]`, m).value));
+      if (v > 0 && v !== num(sp.precio)){ P.save({...sp, precio:v}); bit('prod', `Subió el precio de "${sp.nombre}" (pieza suelta): ${money(num(sp.precio))} → ${money(v)} porque la caja subió a ${money(P.costoRef(b))}`, {imp:true, k:'precio'}); }
+      fija(b); }
+    closeModal(); toast('Precios actualizados'); renderAll(); };
+  return true;
 }
 function saveDoc(coll, obj){ Store.put(coll, obj.id, obj); }
 function delDoc(coll, id){ Store.del(coll, id); }
@@ -734,7 +757,7 @@ function prodModal(init={}, done){
           <label class="field"><span>Piezas que trae</span><input type="number" id="pf_abreN" min="2" step="1" value="${esc(p.abre?.n||'')}" placeholder="20"></label>
           <label class="field" style="grid-column:span 2"><span>Producto suelto</span><select id="pf_abreP"><option value="__new">＋ Crear nuevo producto suelto</option>${P.all().filter(x => x.id !== p.id && !esPrep(x)).sort((a,b)=>a.nombre.localeCompare(b.nombre,'es')).map(x=>`<option value="${esc(x.id)}" ${p.abre?.p===x.id?'selected':''}>${esc(x.nombre)}</option>`).join('')}</select></label>
           <label class="field" id="pf_abreNomBox" style="grid-column:span 2"><span>Nombre del producto suelto</span><input type="text" id="pf_abreNom" placeholder="Ej. Cigarro Marca X suelto"></label>
-          <label class="field" id="pf_abrePrBox"><span>Precio de la pieza suelta</span><input type="number" id="pf_abrePr" min="0" step="any" inputmode="decimal"></label>
+          <label class="field" id="pf_abrePrBox"><span>Precio de venta por pieza suelta</span><input type="number" id="pf_abrePr" min="0" step="any" inputmode="decimal"></label>
           <div class="muted small" id="pf_abreTxt" style="grid-column:1/-1"></div>
         </div>
       </div>
@@ -789,9 +812,11 @@ function prodModal(init={}, done){
   $('#pf_prep', m).addEventListener('change', prepToggle); prepToggle();
   // ---- caja que se abre en piezas sueltas ----
   const abreUpd = () => { const on = $('#pf_abreOn',m).checked; $('#pf_abreBox',m).hidden = !on; if (!on) return;
-    const nuevo = $('#pf_abreP',m).value === '__new'; $('#pf_abrePrBox',m).hidden = !nuevo; $('#pf_abreNomBox',m).hidden = !nuevo;
+    const nuevo = $('#pf_abreP',m).value === '__new'; $('#pf_abreNomBox',m).hidden = !nuevo;
+    const sel = $('#pf_abreP',m).value; if (sel !== abreSelAnt){ abreSelAnt = sel; const sp = S.prods.get(sel); $('#pf_abrePr',m).value = sp ? num(sp.precio) || '' : ''; }
     const n = num($('#pf_abreN',m).value), c = num($('#pf_costo',m).value), nom = $('#pf_nombre',m).value.trim() || 'este producto';
-    $('#pf_abreTxt',m).innerHTML = n >= 2 ? `Al abrir 1 ${esc(nom)} entran <b>${n}</b> piezas ${nuevo?`al producto nuevo <b>${esc($('#pf_abreNom',m).value.trim() || nom+' suelto')}</b>`:'al producto suelto'}${c>0?` con costo de <b>${money(c/n)}</b> cada una`:''}.${nuevo && num($('#pf_abrePr',m).value)>0 && c>0 ? ` Margen por pieza ${pct(margenDe(num($('#pf_abrePr',m).value), c/n))}.`:''}` : 'Escribe cuántas piezas trae.'; };
+    $('#pf_abreTxt',m).innerHTML = n >= 2 ? `Al abrir 1 ${esc(nom)} entran <b>${n}</b> piezas ${nuevo?`al producto nuevo <b>${esc($('#pf_abreNom',m).value.trim() || nom+' suelto')}</b>`:'al producto suelto'}${c>0?` con costo de <b>${money(c/n)}</b> cada una`:''}.${num($('#pf_abrePr',m).value)>0 && c>0 ? ` Vendida a ${money(num($('#pf_abrePr',m).value))} ganas ${money(num($('#pf_abrePr',m).value)-c/n)} por pieza (margen ${pct(margenDe(num($('#pf_abrePr',m).value), c/n))}).`:''}` : 'Escribe cuántas piezas trae.'; };
+  let abreSelAnt = null;
   ['#pf_abreOn','#pf_abreN','#pf_abreP','#pf_abrePr','#pf_abreNom','#pf_costo','#pf_nombre'].forEach(sel => $(sel,m).addEventListener('input', abreUpd)); $('#pf_abreOn',m).addEventListener('change', abreUpd); abreUpd();
   const del = $('#pf_del', m);
   if (del) del.onclick = () => {
@@ -810,7 +835,7 @@ function prodModal(init={}, done){
     if (prep && !recOk.length){ err.textContent = 'Agrega al menos un ingrediente con su cantidad.'; return; }
     const abreOn = !prep && $('#pf_abreOn',m).checked, abreN = Math.floor(num($('#pf_abreN',m).value)), abreSel = $('#pf_abreP',m).value;
     if (abreOn && abreN < 2){ err.textContent = 'Escribe cuántas piezas trae la caja (2 o más).'; $('#pf_abreN',m).focus(); return; }
-    if (abreOn && abreSel === '__new' && !(num($('#pf_abrePr',m).value) > 0)){ err.textContent = 'Pon el precio de la pieza suelta.'; $('#pf_abrePr',m).focus(); return; }
+    if (abreOn && !(num($('#pf_abrePr',m).value) > 0)){ err.textContent = 'Pon el precio de la pieza suelta.'; $('#pf_abrePr',m).focus(); return; }
     let id = p.id;
     if (!id) { id = codigo ? safeId(codigo) : 'p'+uid(); if (S.prods.has(id)) id = 'p'+uid(); }
     const costo = num($('#pf_costo',m).value); const prev = S.prods.get(id) || {};
@@ -825,7 +850,10 @@ function prodModal(init={}, done){
       if (sid === '__new'){ sid = 'p'+uid(); const cu = costo > 0 ? Math.round(costo/abreN*10000)/10000 : 0;
         P.save({id:sid, codigo:'', nombre:$('#pf_abreNom',m).value.trim() || `${nombre} suelto`, categoria:np.categoria, unidad:'pza', proveedor:np.proveedor, costo:cu, ultCosto:cu, precio:r2(num($('#pf_abrePr',m).value)), precioMay:0, minMay:0, minimo:0, fav:true, emp:np.emp});
         bit('prod', `Dio de alta "${$('#pf_abreNom',m).value.trim() || nombre+' suelto'}" para vender por pieza (${abreN} por caja de "${nombre}") a ${money(num($('#pf_abrePr',m).value))}`); }
-      np.abre = {p:sid, n:abreN};
+      else { const sp = S.prods.get(sid), prS = r2(num($('#pf_abrePr',m).value));
+        if (sp && num(sp.precio) !== prS){ P.save({...sp, precio:prS}); bit('prod', `Cambió el precio de "${sp.nombre}" (pieza suelta): ${money(num(sp.precio))} → ${money(prS)}`, {imp:true, k:'precio'}); } }
+      // costo de la caja con el que se fijó el precio suelto: si sube, se sugerirá subir el precio
+      np.abre = {p:sid, n:abreN, cRef: costo > 0 ? costo : P.costoRef(prev)};
     } else if (!prep) delete np.abre;
     const nuevaEx = prep ? num(prev.existencia) : r3(num($('#pf_exist',m).value)); const exAnt = num(prev.existencia);
     P.save(np); if (nuevaEx !== exAnt) P.addStock(id, r3(nuevaEx - exAnt));
@@ -1343,6 +1371,7 @@ function guardarCompra(){
   bit('compra', `Registró compra a ${d.prov}${d.folio?' folio '+d.folio:''} por ${money(tot.total)}: ${items.length} productos al inventario${cambios?`, ${cambios} precios de venta cambiados`:''}${d.fecha < S.hoy ? ' · con fecha anterior ('+fechaCorta(d.fecha)+')' : ''}`,
     {imp: d.fecha < S.hoy || cambios > 0, k: cambios ? 'precio' : '', det: cambios ? items.filter(i => i.precio !== i.precioAnt).map(i => `${i.n}: ${money(i.precioAnt)} → ${money(i.precio)}`).join(' · ').slice(0, 600) : ''});
   S.draft = null; saveDraft(); toast(`Compra guardada: ${items.length} productos al inventario${cambios?`, ${cambios} precios actualizados`:''}`); renderCompras(); renderAll();
+  setTimeout(() => sugerirSueltos(sueltosPorSubir().filter(b => items.some(i => i.p === b.id))), 300);
 }
 function compraModal(c){
   if (!c) return;
@@ -1425,8 +1454,9 @@ function renderInventario(){
           <div class="row"><button class="btn primary" id="ajGuardar">Guardar ajuste</button></div>
         </div>
         ${(() => { const cajas = all.filter(b => b.abre && S.prods.get(b.abre.p)).sort((a,b)=>a.nombre.localeCompare(b.nombre,'es')); if (!cajas.length) return '';
-          return `<div class="card stack"><div><h3>Abrir cajas en piezas sueltas</h3><p class="muted small" style="margin-top:4px">Pasa cajetillas o cajas cerradas a piezas para venderlas sueltas. Al vender, si ya no hay sueltas, se abre una sola.</p></div>
-          <div class="tablewrap"><table><thead><tr><th>Caja</th><th class="r">Hay</th><th>Se vuelve</th><th class="r">Sueltas</th><th></th></tr></thead><tbody>${cajas.map(b => { const sp = S.prods.get(b.abre.p); return `<tr><td>${esc(b.nombre)}</td><td class="r num">${qtyFmt(num(b.existencia), b.unidad)}</td><td class="small">${num(b.abre.n)} × ${esc(sp.nombre)}</td><td class="r num">${qtyFmt(num(sp.existencia), sp.unidad)}</td>
+          const sube = sueltosPorSubir();
+          return `<div class="card stack"><div><h3>Abrir cajas en piezas sueltas</h3>${sube.length?`<div class="banner warn" style="margin-top:8px"><p>Subió el costo de ${sube.length} caja${sube.length>1?'s':''}. Revisa el precio de la pieza suelta.</p><button class="btn sm" id="btnSugSueltos">Revisar precios</button></div>`:''}<p class="muted small" style="margin-top:4px">Pasa cajetillas o cajas cerradas a piezas para venderlas sueltas. Al vender, si ya no hay sueltas, se abre una sola.</p></div>
+          <div class="tablewrap"><table><thead><tr><th>Caja</th><th class="r">Hay</th><th>Se vuelve</th><th class="r">Sueltas</th><th></th></tr></thead><tbody>${cajas.map(b => { const sp = S.prods.get(b.abre.p); return `<tr><td>${esc(b.nombre)}</td><td class="r num">${qtyFmt(num(b.existencia), b.unidad)}</td><td class="small">${num(b.abre.n)} × ${esc(sp.nombre)} · ${money(sp.precio)}${num(b.abre.cRef)>0 && P.costoRef(b) > num(b.abre.cRef)+0.005 ? ` <span class="chip warn">sugerido ${money(precioSugSuelto(b))}</span>` : ''}</td><td class="r num">${qtyFmt(num(sp.existencia), sp.unidad)}</td>
             <td class="r" style="white-space:nowrap"><input type="number" min="1" step="1" value="1" data-abq="${esc(b.id)}" style="width:64px" aria-label="Cajas a abrir"> <button class="btn sm" data-abrir="${esc(b.id)}" ${num(b.existencia)>=1?'':'disabled'}>Abrir</button></td></tr>`; }).join('')}</tbody></table></div></div>`; })()}
         <div class="card stack">
           <div class="spread"><div><h3>Por resurtir</h3>${low.length?`<p class="muted small" style="margin-top:4px">Pedido sugerido: <b>${money(low.reduce((a,p)=>a+Math.max(0, Math.ceil(num(p.minimo)*2-num(p.existencia)))*P.costoRef(p),0))}</b> a último costo</p>`:''}</div><button class="btn sm" id="btnPedido">Descargar lista de pedido</button></div>
@@ -1447,8 +1477,9 @@ function renderInventario(){
     S.conteo = {t:new Date().toISOString(), items:pick.map(p=>({p:p.id, n:p.nombre, u:p.unidad, c:''}))}; ls.set('pos_conteo', S.conteo); renderInventario();
   };
   bindPicker('#ajProd', '#ajRes', p => { S.selAj = p.id; $('#ajProd').value = p.nombre; $('#ajQ').value = num(p.existencia); $('#ajQ').focus(); $('#ajQ').select(); });
+  const bss = $('#btnSugSueltos'); if (bss) bss.onclick = () => sugerirSueltos();
   $$('[data-abrir]').forEach(bt => bt.onclick = () => { const b = S.prods.get(bt.dataset.abrir); const inp = $(`[data-abq="${CSS.escape(bt.dataset.abrir)}"]`); const k = desarmar(b, Math.max(1, Math.floor(num(inp?.value)||1)));
-    if (k) { const sp = S.prods.get(b.abre.p); toast(`Se abri${k>1?'eron':'ó'} ${k}: +${qtyFmt(k*num(b.abre.n), sp?.unidad)} de ${sp?.nombre}`); renderAll(); } else toast('No hay cajas cerradas en existencia.'); });
+    if (k) { const sp = S.prods.get(b.abre.p); toast(`Se abri${k>1?'eron':'ó'} ${k}: +${qtyFmt(k*num(b.abre.n), sp?.unidad)} de ${sp?.nombre}`); renderAll(); sugerirSueltos([S.prods.get(b.id)]); } else toast('No hay cajas cerradas en existencia.'); });
   $('#ajGuardar').onclick = () => {
     const p = S.prods.get(S.selAj); if (!p){ $('#ajProd').focus(); toast('Elige un producto.'); return; }
     if ($('#ajQ').value === ''){ $('#ajQ').focus(); return; }
