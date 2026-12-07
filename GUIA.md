@@ -80,6 +80,7 @@ También puedes llenar la **plantilla** (Productos → *Descargar plantilla*).
 | Pago a proveedor / retiro | **Caja y corte** → *Meter o sacar efectivo*. |
 | Llega mercancía | **Compras** → *Nueva compra*. Suma al inventario, calcula costo real por pieza y sugiere precio. |
 | Al cerrar | **Caja y corte** → cuenta el efectivo → *Cerrar turno*. |
+| Revisar un corte | **Caja y corte** → *Reporte de corte* → elige el día → **Ver reporte**. Muestra cuadre de caja, ventas, gastos, entradas y salidas, utilidad bruta y neta, márgenes, ticket promedio, ventas por hora, por categoría y por empresa, lo más vendido y alertas. Se descarga en Excel o se imprime. |
 | Cada semana | **Ajustes** → *Respaldo completo (.json)* y guárdalo en tu correo o USB. |
 
 ### Modo caja y candados (para la empleada)

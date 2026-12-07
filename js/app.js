@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.3.1';
+const APP_VERSION = '1.4.0';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -194,7 +194,7 @@ function editDia(fn){ const d = structuredClone(S.dia || blankDia()); d.fecha = 
 function ticketsDe(a, b){ const out = [], can = M('cancelaciones'); for (const c of M('tickets').values()){ if (c.fecha < a || c.fecha > b) continue; for (const t of (c.tickets||[])){ const k = can.get(t.id); out.push(k ? {...t, fecha:c.fecha, x:1, xt:k.xt} : {...t, fecha:c.fecha}); } } return out.sort((x,y)=>x.t.localeCompare(y.t)); }
 function todayTickets(){ return ticketsDe(S.hoy, S.hoy); }
 function turnoAbierto(){ return S.dia && S.dia.turno && S.dia.turno.abierto ? S.dia.turno : null; }
-function salidaCaja(monto, concepto, emp){ const tu = turnoAbierto(); if (!tu) return false; bit('caja', `Sacó ${money(r2(monto))} de la caja: ${concepto}`); editDia(d => d.movs.push({id:uid(), t:new Date().toISOString(), tu:tu.num, tipo:'salida', monto:r2(monto), concepto, modo:S.modo, ...(emp ? {e:emp} : {})})); return true; }
+function salidaCaja(monto, concepto, emp, k){ const tu = turnoAbierto(); if (!tu) return false; bit('caja', `Sacó ${money(r2(monto))} de la caja: ${concepto}`); editDia(d => d.movs.push({id:uid(), t:new Date().toISOString(), tu:tu.num, tipo:'salida', monto:r2(monto), concepto, modo:S.modo, ...(emp ? {e:emp} : {}), ...(k ? {k} : {})})); return true; }
 /* Desglose por empresa de un grupo de tickets y movimientos de caja */
 function porEmpresa(tickets, movs=[]){
   const out = {};
@@ -548,7 +548,7 @@ function registrarVenta(pago, recibido){
   const tu = turnoAbierto(); if (!tu) return null;
   const L = cartLines(); if (!L.length) return null;
   const now = new Date().toISOString();
-  const items = L.map(l => ({ p:l.snap?'varios':l.id, c:l.p.codigo||'', n:l.p.nombre, q:l.q, u:l.p.unidad==='kg'?'kg':'pza', pr:l.precio, co:num(l.p.costo), m:l.may?1:0, imp:l.imp, v:l.snap?1:0, e:l.e }));
+  const items = L.map(l => ({ p:l.snap?'varios':l.id, c:l.p.codigo||'', n:l.p.nombre, q:l.q, u:l.p.unidad==='kg'?'kg':'pza', pr:l.precio, co:num(l.p.costo), m:l.may?1:0, imp:l.imp, v:l.snap?1:0, e:l.e, ...(l.pe ? {lp:precioLinea(l.p, l.q).precio} : {}) }));
   const gtotal = r2(items.reduce((a,i)=>a+i.imp,0));
   const rec = pago==='efectivo' ? recibido : gtotal, cam = pago==='efectivo' ? r2(recibido-gtotal) : 0;
   // un ticket por empresa; si hay dos, quedan ligados por "g" y comparten el pago
@@ -833,6 +833,7 @@ function renderCaja(){
       };
     };
   }
+  if (admin()) renderCortesLista();
   renderVentasHoy();
 }
 /* Tabla de cuánto del cajón y de lo cobrado es de cada empresa */
@@ -844,9 +845,195 @@ function empDesglose(pe){
     </tbody></table></div><p class="muted small">El fondo y los movimientos "de la caja en general" no se reparten. Lo cobrado con tarjeta o transferencia llega a una sola cuenta: revisa a qué empresa le toca.</p></div>`;
 }
 function cortesCard(){
-  const cs = S.dia?.cortes||[]; if (!cs.length) return '';
-  return `<div class="card stack"><h3>Cortes de hoy</h3><div class="tablewrap"><table><thead><tr><th>Turno</th><th>Horario</th><th class="r">Debía haber</th><th class="r">Contado</th><th class="r">Diferencia</th></tr></thead><tbody>
-    ${cs.map(c=>`<tr><td>${c.tu}${c.ciego?' <span class="chip">ciego</span>':''}</td><td class="mono">${hhmm(c.inicio)}–${hhmm(c.fin)}</td><td class="r num">${money(c.esperado)}</td><td class="r num">${money(c.contado)}</td><td class="r dif ${c.dif<0?'neg':c.dif>0?'pos':''}">${c.dif>0?'+':''}${money(c.dif)}</td></tr>`).join('')}</tbody></table></div></div>`;
+  const cs = S.dia?.cortes||[];
+  return `<div class="card stack" id="corteRepCard"><div class="spread"><h3>Reporte de corte</h3>
+      <label class="row small" style="gap:6px">Día <input type="date" id="crFecha" value="${S.hoy}" max="${S.hoy}" style="width:auto"></label></div>
+    <div id="crLista"></div></div>`;
+}
+function cortesDe(fecha){
+  const d = fecha === S.hoy ? S.dia : M('dias').get(fecha);
+  const cs = (d?.cortes||[]).slice().sort((a,b)=>a.tu-b.tu);
+  const tu = fecha === S.hoy ? turnoAbierto() : null;
+  return {d, cs, tu};
+}
+function renderCortesLista(){
+  const box = $('#crLista'); if (!box) return;
+  const fecha = $('#crFecha').value || S.hoy; const {cs, tu} = cortesDe(fecha);
+  if (!cs.length && !tu){ box.innerHTML = '<p class="muted small">No hay cortes ese día.</p>'; return; }
+  box.innerHTML = `<div class="tablewrap"><table><thead><tr><th>Turno</th><th>Horario</th><th class="r">Vendido</th><th class="r">Diferencia</th><th></th></tr></thead><tbody>
+    ${cs.map(c=>`<tr><td>${c.tu}${c.ciego?' <span class="chip">ciego</span>':''}</td><td class="mono">${hhmm(c.inicio)}–${hhmm(c.fin)}</td><td class="r num">${money(c.total)}</td><td class="r dif ${c.dif<0?'neg':c.dif>0?'pos':''}">${c.dif>0?'+':''}${money(c.dif)}</td><td class="r"><button class="btn sm" data-crep="${c.tu}">Ver reporte</button></td></tr>`).join('')}
+    ${tu?`<tr><td>${tu.num} <span class="chip ok">abierto</span></td><td class="mono">${hhmm(tu.inicio)}–ahora</td><td class="r num">${money(resumenTurno(tu).total)}</td><td class="r muted">—</td><td class="r"><button class="btn sm" data-crep="${tu.num}">Ver avance</button></td></tr>`:''}
+    </tbody></table></div>`;
+}
+document.addEventListener('change', e => { if (e.target.id === 'crFecha') renderCortesLista(); });
+document.addEventListener('click', e => { const b = e.target.closest('[data-crep]'); if (b) corteReporte($('#crFecha').value || S.hoy, +b.dataset.crep); });
+
+/* Tipo de una salida de caja (las anteriores a la v1.4 se deducen del concepto) */
+function tipoSalida(m){
+  if (m.k) return m.k;
+  const c = String(m.concepto||'');
+  if (/^(Pago a|Compra a) /.test(c)) return 'compra';
+  if (CATS_GASTO.some(g => c === g || c.startsWith(g + ':'))) return 'gasto';
+  return 'otro';
+}
+/* Todo lo que pasó en un turno, con su rentabilidad */
+function datosCorte(fecha, nt){
+  const {d, cs, tu} = cortesDe(fecha);
+  const c = cs.find(x => x.tu === nt); const abierto = !c && tu && tu.num === nt;
+  if (!c && !abierto) return null;
+  const tk = ticketsDe(fecha, fecha).filter(t => t.tu === nt);
+  const ok = tk.filter(t => !t.x), can = tk.filter(t => t.x);
+  const movs = (d?.movs||[]).filter(m => m.tu === nt).slice().sort((a,b)=>String(a.t).localeCompare(String(b.t)));
+  const sum = (a, f) => r2(a.reduce((x,y)=>x+f(y),0));
+  const by = m => sum(ok.filter(t => t.pago === m), t => t.total);
+  const ef = by('efectivo'), ta = by('tarjeta'), tr = by('transferencia'), total = r2(ef+ta+tr);
+  const items = ok.flatMap(t => t.items.map(i => ({...i, e:t.e, t:t.t})));
+  const costo = sum(items, i => i.q*num(i.co));
+  const bruta = r2(total - costo);
+  const ent = sum(movs.filter(m => m.tipo==='entrada'), m => m.monto);
+  const sals = movs.filter(m => m.tipo==='salida');
+  const salK = k => sum(sals.filter(m => tipoSalida(m) === k), m => m.monto);
+  const salCompra = salK('compra'), salGasto = salK('gasto'), salOtro = salK('otro'), sal = r2(salCompra+salGasto+salOtro);
+  const gastosDia = [...S.gastos.values()].filter(g => g.fecha === fecha && !g.caja);
+  const gastosDiaTot = sum(gastosDia, g => num(g.monto));
+  const neta = r2(bruta - salGasto);
+  const ventas = new Set(ok.map(t => t.g || t.id)).size;
+  const arts = r3(items.reduce((a,i)=>a+(i.u==='kg'?0:i.q),0)), kilos = r3(items.reduce((a,i)=>a+(i.u==='kg'?i.q:0),0));
+  const sinCosto = items.filter(i => !i.v && !(num(i.co) > 0)), varios = items.filter(i => i.v);
+  const bajoCosto = items.filter(i => num(i.co) > 0 && num(i.pr) < num(i.co));
+  const cambiados = items.filter(i => i.lp != null);
+  const dif = sum(cambiados, i => (num(i.pr) - num(i.lp)) * i.q);
+  // por producto
+  const pm = new Map();
+  for (const i of items){ const k = i.v ? 'v:'+i.n : i.p; const x = pm.get(k) || {n:i.n, u:i.u, q:0, venta:0, costo:0, cat:(S.prods.get(i.p)?.categoria)||(i.v?'Varios':'Sin categoría')}; x.q = r3(x.q+i.q); x.venta = r2(x.venta+i.imp); x.costo = r2(x.costo+i.q*num(i.co)); pm.set(k, x); }
+  const prods = [...pm.values()].map(x => ({...x, util:r2(x.venta-x.costo)}));
+  const cm = new Map(); for (const x of prods){ const y = cm.get(x.cat) || {cat:x.cat, venta:0, costo:0}; y.venta = r2(y.venta+x.venta); y.costo = r2(y.costo+x.costo); cm.set(x.cat, y); }
+  const cats = [...cm.values()].map(y => ({...y, util:r2(y.venta-y.costo)})).sort((a,b)=>b.venta-a.venta);
+  const hm = new Map(); for (const t of ok){ const h = new Date(t.t).getHours(); hm.set(h, r2((hm.get(h)||0)+t.total)); }
+  const horas = [...hm.entries()].sort((a,b)=>a[0]-b[0]);
+  const fondo = num(c ? c.fondo : tu.fondo), esperado = r2(fondo + ef + ent - sal);
+  const inicio = c ? c.inicio : tu.inicio, fin = c ? c.fin : new Date().toISOString();
+  const emp = multi() ? EMP_IDS.map(id => { const o = ok.filter(t => empId(t.e) === id); const v = sum(o, t => t.total), co = sum(o.flatMap(t=>t.items), i => i.q*num(i.co)); return {id, venta:v, costo:co, util:r2(v-co)}; }) : null;
+  return { fecha, num:nt, abierto, c, inicio, fin, min: Math.max(1, Math.round((new Date(fin) - new Date(inicio))/60000)),
+    fondo, ef, ta, tr, total, ent, sal, salCompra, salGasto, salOtro, esperado, contado: c ? c.contado : null, dif: c ? c.dif : null, nota: c?.nota||'', ciego: c?.ciego,
+    costo, bruta, neta, mBruto: total ? bruta/total : null, mNeto: total ? neta/total : null, markup: costo ? bruta/costo : null,
+    ventas, tickets: ok.length, promedio: ventas ? r2(total/ventas) : 0, arts, kilos, can, canTot: sum(can, t => t.total),
+    movs, gastosDia, gastosDiaTot, netaDia: r2(neta - gastosDiaTot), sinCosto, sinCostoTot: sum(sinCosto, i => i.imp), varios, variosTot: sum(varios, i => i.imp),
+    bajoCosto, cambiados, difPrecio: r2(dif), prods, cats, horas, emp, eqs: [...new Set(tk.map(t => t.eq))].length };
+}
+function corteReporte(fecha, nt){
+  const R = datosCorte(fecha, nt); if (!R){ toast('No encontré ese corte.'); return; }
+  const P_ = v => pct(v); const neg = v => v < 0 ? 'neg' : '';
+  const top = R.prods.slice().sort((a,b)=>b.venta-a.venta).slice(0,10);
+  const topU = R.prods.slice().sort((a,b)=>b.util-a.util).slice(0,5);
+  const maxH = Math.max(1, ...R.horas.map(h=>h[1]));
+  const dur = R.min >= 60 ? `${Math.floor(R.min/60)} h ${R.min%60} min` : `${R.min} min`;
+  const alertas = [];
+  if (R.dif) alertas.push(`Caja con ${R.dif<0?'<b>faltante</b>':'sobrante'} de ${money(Math.abs(R.dif))}.`);
+  if (R.can.length) alertas.push(`${R.can.length} venta${R.can.length>1?'s':''} cancelada${R.can.length>1?'s':''} por ${money(R.canTot)}.`);
+  if (R.cambiados.length) alertas.push(`${R.cambiados.length} producto${R.cambiados.length>1?'s':''} con precio cambiado en la venta (${R.difPrecio<0?'se dejó de cobrar '+money(-R.difPrecio):'se cobró '+money(R.difPrecio)+' de más'} contra el precio de lista).`);
+  if (R.bajoCosto.length) alertas.push(`${R.bajoCosto.length} producto${R.bajoCosto.length>1?'s':''} vendido${R.bajoCosto.length>1?'s':''} por debajo del costo.`);
+  if (R.sinCosto.length) alertas.push(`${money(R.sinCostoTot)} vendidos en productos <b>sin costo registrado</b>: inflan el margen.`);
+  if (R.varios.length) alertas.push(`${money(R.variosTot)} vendidos como "Varios" (productos sin registrar, sin costo).`);
+  const m = openModal(`
+    <div class="modal-h"><div><div class="lbl">Reporte de corte${R.abierto?' · turno abierto (avance)':''}</div><h2>Turno ${R.num} · ${fechaCorta(R.fecha)}</h2>
+      <div class="muted small">${hhmm(R.inicio)}–${R.abierto?'ahora':hhmm(R.fin)} · ${dur}${R.ciego?' · corte a ciegas':''}${R.nota?' · Nota: '+esc(R.nota):''}</div></div><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
+    <div class="stack" style="gap:16px">
+      <div class="kpis">
+        <div class="kpi"><div class="lbl">Ventas</div><div class="v">${money(R.total)}</div><div class="d">${R.ventas} ventas · ticket promedio ${money(R.promedio)}</div></div>
+        <div class="kpi"><div class="lbl">Utilidad bruta</div><div class="v">${money(R.bruta)}</div><div class="d">Margen bruto ${P_(R.mBruto)}</div></div>
+        <div class="kpi ${neg(R.neta)}"><div class="lbl">Utilidad neta</div><div class="v">${money(R.neta)}</div><div class="d">Margen neto ${P_(R.mNeto)} · después de gastos del turno</div></div>
+        <div class="kpi ${R.dif<0?'neg':''}"><div class="lbl">Diferencia de caja</div><div class="v">${R.dif===null?'—':(R.dif>0?'+':'')+money(R.dif)}</div><div class="d">${R.dif===null?'El turno sigue abierto':R.dif===0?'Cuadró exacto':R.dif<0?'Faltante':'Sobrante'}</div></div>
+      </div>
+      ${alertas.length?`<div class="banner warn"><div class="stack" style="gap:4px">${alertas.map(a=>`<p>${a}</p>`).join('')}</div></div>`:''}
+      <div class="cols">
+        <div class="card stack"><h3>Cuadre de caja</h3><div class="sum">
+          <span>Fondo inicial</span><span class="num">${money(R.fondo)}</span>
+          <span>+ Ventas en efectivo</span><span class="num">${money(R.ef)}</span>
+          <span>+ Entradas de efectivo</span><span class="num">${money(R.ent)}</span>
+          <span>− Pagos a proveedores</span><span class="num">${money(R.salCompra)}</span>
+          <span>− Gastos pagados de la caja</span><span class="num">${money(R.salGasto)}</span>
+          <span>− Retiros y otras salidas</span><span class="num">${money(R.salOtro)}</span>
+          <span class="tot">Debía haber</span><span class="num tot">${money(R.esperado)}</span>
+          ${R.contado!==null?`<span>Contado</span><span class="num">${money(R.contado)}</span><span>Diferencia</span><span class="num dif ${R.dif<0?'neg':R.dif>0?'pos':''}">${R.dif>0?'+':''}${money(R.dif)}</span>`:''}
+        </div></div>
+        <div class="card stack"><h3>Rentabilidad</h3><div class="sum">
+          <span>Ventas</span><span class="num">${money(R.total)}</span>
+          <span>− Costo de lo vendido</span><span class="num">${money(R.costo)}</span>
+          <span class="tot">Utilidad bruta</span><span class="num tot">${money(R.bruta)}</span>
+          <span>Margen bruto (sobre venta)</span><span class="num">${P_(R.mBruto)}</span>
+          <span>Ganancia promedio sobre costo</span><span class="num">${P_(R.markup)}</span>
+          <span>− Gastos pagados en el turno</span><span class="num">${money(R.salGasto)}</span>
+          <span class="tot">Utilidad neta del turno</span><span class="num tot">${money(R.neta)}</span>
+          <span>Margen neto</span><span class="num">${P_(R.mNeto)}</span>
+        </div>
+        ${R.gastosDiaTot?`<p class="muted small">Ese día hay además ${money(R.gastosDiaTot)} de gastos que no salieron de la caja. Restándolos, la utilidad sería ${money(R.netaDia)}.</p>`:''}
+        <p class="muted small">Los pagos a proveedores no son gasto: son mercancía que entra al inventario.</p></div>
+      </div>
+      <div class="cols">
+        <div class="card stack"><h3>Ventas</h3><div class="sum">
+          <span>Efectivo</span><span class="num">${money(R.ef)} <span class="muted small">${P_(R.total?R.ef/R.total:null)}</span></span>
+          <span>Tarjeta</span><span class="num">${money(R.ta)} <span class="muted small">${P_(R.total?R.ta/R.total:null)}</span></span>
+          <span>Transferencia</span><span class="num">${money(R.tr)} <span class="muted small">${P_(R.total?R.tr/R.total:null)}</span></span>
+          <span>Número de ventas</span><span class="num">${R.ventas}</span>
+          <span>Ticket promedio</span><span class="num">${money(R.promedio)}</span>
+          <span>Piezas vendidas${R.kilos?' / kilos':''}</span><span class="num">${R.arts}${R.kilos?' / '+R.kilos+' kg':''}</span>
+          <span>Ventas por hora</span><span class="num">${money(R.total/Math.max(1,R.min/60))}</span>
+          <span>Canceladas</span><span class="num">${R.can.length} · ${money(R.canTot)}</span>
+        </div></div>
+        <div class="card stack"><h3>Ventas por hora</h3>${R.horas.length?`<div class="bars-h">${R.horas.map(([h,v])=>`<div class="barrow"><span>${String(h).padStart(2,'0')}:00</span><span class="mono" style="text-align:right">${money(v)}</span><span class="track"><i style="width:${(v/maxH*100).toFixed(1)}%"></i></span></div>`).join('')}</div>`:'<p class="muted small">Sin ventas.</p>'}</div>
+      </div>
+      ${R.emp?`<div class="stack" style="gap:6px"><h3>Por empresa</h3><div class="tablewrap"><table><thead><tr><th>Empresa</th><th class="r">Ventas</th><th class="r">Costo</th><th class="r">Utilidad</th><th class="r">Margen</th></tr></thead><tbody>${R.emp.map(x=>`<tr><td>${empChip(x.id)} ${esc(empNom(x.id))}</td><td class="r num">${money(x.venta)}</td><td class="r num">${money(x.costo)}</td><td class="r num">${money(x.util)}</td><td class="r num">${P_(x.venta?x.util/x.venta:null)}</td></tr>`).join('')}</tbody></table></div></div>`:''}
+      <div class="stack" style="gap:6px"><h3>Por categoría</h3><div class="tablewrap"><table><thead><tr><th>Categoría</th><th class="r">Ventas</th><th class="r">Utilidad</th><th class="r">Margen</th><th class="r">% de la venta</th></tr></thead><tbody>${R.cats.map(x=>`<tr><td>${esc(x.cat)}</td><td class="r num">${money(x.venta)}</td><td class="r num">${money(x.util)}</td><td class="r num">${P_(x.venta?x.util/x.venta:null)}</td><td class="r num">${P_(R.total?x.venta/R.total:null)}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Sin ventas</td></tr>'}</tbody></table></div></div>
+      <div class="cols">
+        <div class="stack" style="gap:6px"><h3>Lo más vendido</h3><div class="tablewrap"><table><thead><tr><th>Producto</th><th class="r">Cant.</th><th class="r">Venta</th></tr></thead><tbody>${top.map(x=>`<tr><td>${esc(x.n)}</td><td class="r num">${qtyFmt(x.q,x.u)}</td><td class="r num">${money(x.venta)}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">—</td></tr>'}</tbody></table></div></div>
+        <div class="stack" style="gap:6px"><h3>Lo que más dejó</h3><div class="tablewrap"><table><thead><tr><th>Producto</th><th class="r">Utilidad</th><th class="r">Margen</th></tr></thead><tbody>${topU.map(x=>`<tr><td>${esc(x.n)}</td><td class="r num">${money(x.util)}</td><td class="r num">${P_(x.venta?x.util/x.venta:null)}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">—</td></tr>'}</tbody></table></div></div>
+      </div>
+      ${R.cambiados.length||R.bajoCosto.length?`<div class="stack" style="gap:6px"><h3>Precios a revisar</h3><div class="tablewrap"><table><thead><tr><th>Hora</th><th>Producto</th><th class="r">Precio lista</th><th class="r">Cobrado</th><th class="r">Costo</th></tr></thead><tbody>${[...new Set([...R.cambiados, ...R.bajoCosto])].map(i=>`<tr><td class="mono">${hhmm(i.t)}</td><td>${esc(i.n)} ${i.lp!=null?'<span class="chip warn">cambiado</span>':''}${num(i.pr)<num(i.co)?' <span class="chip bad">bajo costo</span>':''}</td><td class="r num">${i.lp!=null?money(i.lp):'—'}</td><td class="r num">${money(i.pr)}</td><td class="r num">${money(i.co)}</td></tr>`).join('')}</tbody></table></div></div>`:''}
+      <div class="stack" style="gap:6px"><h3>Movimientos de efectivo</h3>${R.movs.length?`<div class="tablewrap"><table><thead><tr><th>Hora</th><th>Tipo</th><th>Concepto</th><th class="r">Monto</th></tr></thead><tbody>${R.movs.map(mv=>`<tr><td class="mono">${hhmm(mv.t)}</td><td>${mv.tipo==='entrada'?'Entrada':({compra:'Pago a proveedor',gasto:'Gasto',otro:'Salida'})[tipoSalida(mv)]}</td><td>${esc(mv.concepto||'')}</td><td class="r num dif ${mv.tipo==='salida'?'neg':'pos'}">${mv.tipo==='salida'?'−':'+'}${money(mv.monto)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="muted small">Sin entradas ni salidas.</p>'}</div>
+      ${R.can.length?`<div class="stack" style="gap:6px"><h3>Ventas canceladas</h3><div class="tablewrap"><table><thead><tr><th>Hora</th><th>Artículos</th><th class="r">Total</th></tr></thead><tbody>${R.can.map(t=>`<tr><td class="mono">${hhmm(t.t)}</td><td>${esc(t.items.map(i=>i.n).join(', ').slice(0,90))}</td><td class="r num">${money(t.total)}</td></tr>`).join('')}</tbody></table></div></div>`:''}
+    </div>
+    <div class="modal-f"><button class="btn" id="crXls">Descargar Excel</button><button class="btn" id="crImp">Imprimir resumen</button><button class="btn primary" data-close>Listo</button></div>`, {wide:true});
+  $$('[data-close]', m).forEach(b => b.onclick = closeModal);
+  $('#crXls', m).onclick = () => corteExcel(R);
+  $('#crImp', m).onclick = () => corteImprimir(R);
+}
+function corteExcel(R){
+  const n = v => r2(v), p = v => v===null||!isFinite(v) ? '' : Math.round(v*1000)/10;
+  const res = [
+    ['Turno', R.num], ['Fecha', R.fecha], ['Horario', `${hhmm(R.inicio)}-${R.abierto?'abierto':hhmm(R.fin)}`],
+    ['Fondo inicial', n(R.fondo)], ['Ventas en efectivo', n(R.ef)], ['Ventas con tarjeta', n(R.ta)], ['Ventas por transferencia', n(R.tr)], ['Ventas totales', n(R.total)],
+    ['Entradas de efectivo', n(R.ent)], ['Pagos a proveedores', n(R.salCompra)], ['Gastos pagados de la caja', n(R.salGasto)], ['Retiros y otras salidas', n(R.salOtro)],
+    ['Debía haber', n(R.esperado)], ['Contado', R.contado===null?'':n(R.contado)], ['Diferencia', R.dif===null?'':n(R.dif)],
+    ['Costo de lo vendido', n(R.costo)], ['Utilidad bruta', n(R.bruta)], ['Margen bruto %', p(R.mBruto)], ['Ganancia promedio sobre costo %', p(R.markup)],
+    ['Utilidad neta del turno', n(R.neta)], ['Margen neto %', p(R.mNeto)], ['Gastos del día fuera de caja', n(R.gastosDiaTot)], ['Utilidad restando gastos del día', n(R.netaDia)],
+    ['Número de ventas', R.ventas], ['Ticket promedio', n(R.promedio)], ['Piezas vendidas', R.arts], ['Kilos vendidos', R.kilos],
+    ['Ventas canceladas', R.can.length], ['Monto cancelado', n(R.canTot)], ['Ventas sin costo registrado', n(R.sinCostoTot)], ['Ventas como Varios', n(R.variosTot)],
+    ['Diferencia por precios cambiados', n(R.difPrecio)], ['Nota', R.nota]
+  ].map(([Concepto, Valor]) => ({Concepto, Valor}));
+  xlsxDownload(`corte-${R.fecha}-turno${R.num}.xlsx`, [
+    ['Resumen', res],
+    ['Productos', R.prods.sort((a,b)=>b.venta-a.venta).map(x => ({Producto:x.n, Categoria:x.cat, Cantidad:x.q, Unidad:x.u, Venta:n(x.venta), Costo:n(x.costo), Utilidad:n(x.util), 'Margen %':p(x.venta?x.util/x.venta:null)}))],
+    ['Categorias', R.cats.map(x => ({Categoria:x.cat, Venta:n(x.venta), Costo:n(x.costo), Utilidad:n(x.util), 'Margen %':p(x.venta?x.util/x.venta:null)}))],
+    ['Movimientos', R.movs.map(mv => ({Hora:hhmm(mv.t), Tipo:mv.tipo==='entrada'?'Entrada':({compra:'Pago a proveedor',gasto:'Gasto',otro:'Salida'})[tipoSalida(mv)], Concepto:mv.concepto||'', Monto:n(mv.tipo==='salida'?-mv.monto:mv.monto)}))]
+  ]);
+}
+function corteImprimir(R){
+  const W_ = num(S.cfg.ancho) >= 40 ? 42 : 32, line = '-'.repeat(W_);
+  const lr = (a,b) => { a = String(a); b = String(b); return a + ' '.repeat(Math.max(1, W_ - a.length - b.length)) + b; };
+  const center = s => ' '.repeat(Math.max(0, Math.floor((W_-String(s).length)/2))) + s;
+  const o = [center(multi() ? (empInfo('e1').nombre || S.cfg.nombre) : (S.cfg.nombre||'Mi tienda')), center(`CORTE TURNO ${R.num}${R.abierto?' (AVANCE)':''}`), center(`${fechaCorta(R.fecha)} ${hhmm(R.inicio)}-${R.abierto?'ahora':hhmm(R.fin)}`), line,
+    lr('Fondo inicial', money(R.fondo)), lr('+ Ventas efectivo', money(R.ef)), lr('+ Entradas', money(R.ent)), lr('- Pagos proveedor', money(R.salCompra)), lr('- Gastos', money(R.salGasto)), lr('- Retiros/otros', money(R.salOtro)),
+    lr('Debia haber', money(R.esperado))];
+  if (R.contado !== null) o.push(lr('Contado', money(R.contado)), lr('Diferencia', money(R.dif)));
+  o.push(line, lr('Ventas efectivo', money(R.ef)), lr('Ventas tarjeta', money(R.ta)), lr('Ventas transferencia', money(R.tr)), lr('TOTAL VENTAS', money(R.total)), lr('Num. ventas', R.ventas), lr('Ticket promedio', money(R.promedio)), lr('Canceladas', `${R.can.length} / ${money(R.canTot)}`), line,
+    lr('Costo vendido', money(R.costo)), lr('Utilidad bruta', money(R.bruta)), lr('Margen bruto', pct(R.mBruto)), lr('Ganancia s/costo', pct(R.markup)), lr('Utilidad neta', money(R.neta)), lr('Margen neto', pct(R.mNeto)), line);
+  if (R.nota) o.push('Nota: ' + R.nota);
+  const ancho = num(S.cfg.ancho) >= 40 ? 80 : 58;
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Corte ${R.num}</title><style>@page{size:${ancho}mm auto;margin:2mm}body{font:${num(S.cfg.tkLetra)||9.5}px/1.3 Consolas,"Courier New",monospace;margin:0;width:${ancho-6}mm;color:#000}pre{white-space:pre-wrap;margin:0;font:inherit}</style></head><body><pre>${esc(o.join('\n'))}</pre></body></html>`;
+  const f = document.createElement('iframe'); f.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0'; document.body.appendChild(f);
+  const d = f.contentWindow.document; d.open(); d.write(html); d.close();
+  setTimeout(() => { try { f.contentWindow.focus(); f.contentWindow.print(); } catch { toast('No se pudo abrir la impresión.'); } setTimeout(() => f.remove(), 60000); }, 150);
 }
 function renderVentasHoy(){
   const tk = todayTickets().slice().reverse(); const tu = turnoAbierto();
@@ -940,7 +1127,7 @@ $('#comprasBox').addEventListener('click', e => {
   if (e.target.closest('[data-pgno]')){ renderCompras(); return; }
   const p2 = e.target.closest('[data-pg2]');
   if (p2){ const c = S.compras.get(p2.dataset.pg2); if (!c) return;
-    if (p2.dataset.con === 'caja' && !salidaCaja(c.total, `Pago a ${c.prov}${c.folio?' folio '+c.folio:''}`, multi() ? empId(c.emp) : undefined)){ toast('Para pagar con efectivo de la caja, primero ábrela.'); return; }
+    if (p2.dataset.con === 'caja' && !salidaCaja(c.total, `Pago a ${c.prov}${c.folio?' folio '+c.folio:''}`, multi() ? empId(c.emp) : undefined, 'compra')){ toast('Para pagar con efectivo de la caja, primero ábrela.'); return; }
     saveDoc('compras', {...c, pagada:1, fpago:S.hoy, con:p2.dataset.con}); bit('compra', `Marcó como pagada la nota de ${c.prov}${c.folio?' folio '+c.folio:''} por ${money(c.total)} (${p2.dataset.con==='caja'?'con efectivo de la caja':'transferencia u otro'})`); toast('Nota marcada como pagada'); renderCompras(); }
 });
 function draftHTML(){
@@ -1056,7 +1243,7 @@ function guardarCompra(){
     P.addStock(it.p, it.pzas);
   }
   saveDoc('compras', {id:d.id, emp:empId(d.emp), fecha:d.fecha, t:now, prov:d.prov, folio:d.folio, pago:d.pago, dias:d.pago==='credito'?num(d.dias):0, vence:d.pago==='credito'?addDays(d.fecha, num(d.dias)):'', pagada:d.pago==='credito'?0:1, sinIva:d.sinIva?1:0, items, sub:tot.sub, iva:tot.iva, total:tot.total});
-  if (d.pago === 'caja') salidaCaja(tot.total, `Compra a ${d.prov}${d.folio?' folio '+d.folio:''}`, multi() ? empId(d.emp) : undefined);
+  if (d.pago === 'caja') salidaCaja(tot.total, `Compra a ${d.prov}${d.folio?' folio '+d.folio:''}`, multi() ? empId(d.emp) : undefined, 'compra');
   if (!findProv(d.prov)) saveDoc('proveedores', {id:safeId(norm(d.prov)).slice(0,60)||('v'+uid()), nombre:d.prov, contacto:'', tel:'', visita:'', dias:d.pago==='credito'?num(d.dias):0, notas:''});
   const cambios = items.filter(i => i.precio !== i.precioAnt).length;
   bit('compra', `Registró compra a ${d.prov}${d.folio?' folio '+d.folio:''} por ${money(tot.total)}: ${items.length} productos al inventario${cambios?`, ${cambios} precios de venta cambiados`:''}${d.fecha < S.hoy ? ' · con fecha anterior ('+fechaCorta(d.fecha)+')' : ''}`,
@@ -1334,7 +1521,7 @@ function renderGastos(){
     const monto = r2(num($('#gMonto').value)); if (monto <= 0){ $('#gMonto').focus(); return; }
     const caja = $('#gCaja').checked; const cat = $('#gCat').value; const concepto = $('#gConc').value.trim();
     const emp = multi() ? (radioVal(document, 'gEmp') === 'ambas' ? 'ambas' : empId(radioVal(document, 'gEmp'))) : 'e1';
-    if (caja && !salidaCaja(monto, `${cat}${concepto?': '+concepto:''}`, multi() ? emp : undefined)){ toast('Para pagar con efectivo de la caja, primero ábrela.'); return; }
+    if (caja && !salidaCaja(monto, `${cat}${concepto?': '+concepto:''}`, multi() ? emp : undefined, 'gasto')){ toast('Para pagar con efectivo de la caja, primero ábrela.'); return; }
     const gf = $('#gFecha').value || S.hoy;
     saveDoc('gastos', {id:uid(), fecha:gf, t:new Date().toISOString(), cat, concepto, monto, caja:caja?1:0, emp});
     bit('gasto', `Registró gasto de ${cat}${concepto?': '+concepto:''} por ${money(monto)}${caja?' (de la caja)':''}${gf < S.hoy ? ' · con fecha anterior ('+fechaCorta(gf)+')' : ''}`, {imp: gf < S.hoy});
