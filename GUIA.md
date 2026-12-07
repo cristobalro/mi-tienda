@@ -80,6 +80,8 @@ También puedes llenar la **plantilla** (Productos → *Descargar plantilla*).
 | Pago a proveedor / retiro | **Caja y corte** → *Meter o sacar efectivo*. |
 | Llega mercancía | **Compras** → *Nueva compra*. Suma al inventario, calcula costo real por pieza y sugiere precio. |
 | Al cerrar | **Caja y corte** → cuenta el efectivo → *Cerrar turno*. |
+| Caja abierta de un día a otro | El turno **sigue abierto** aunque pase la medianoche o se apague el equipo, hasta que hagas su corte. Las ventas se suman a ese turno (y al día en que se abrió). Arriba aparece *"La caja sigue abierta desde el …"*. |
+| Turno que quedó sin corte | Si ya se abrió otro turno, al administrador le sale *"Quedó sin corte el turno … del …"* → **Hacer su corte** → corta ese turno → **Volver al turno de hoy**. |
 | Revisar un corte | **Caja y corte** → *Reporte de corte* → elige el día → **Ver reporte**. Muestra cuadre de caja, ventas, gastos, entradas y salidas, utilidad bruta y neta, márgenes, ticket promedio, ventas por hora, por categoría y por empresa, lo más vendido y alertas. Se descarga en Excel o se imprime. |
 | Cada semana | **Ajustes** → *Respaldo completo (.json)* y guárdalo en tu correo o USB. |
 

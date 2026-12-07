@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.5.1';
+const APP_VERSION = '1.5.2';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -154,7 +154,7 @@ const M = c => Store.map(c);
 Object.defineProperty(S, 'compras', {get: () => M('compras')});
 Object.defineProperty(S, 'gastos', {get: () => M('gastos')});
 Object.defineProperty(S, 'provs', {get: () => M('proveedores')});
-Object.defineProperty(S, 'dia', {get: () => Store.get('dias', S.hoy)});
+Object.defineProperty(S, 'dia', {get: () => Store.get('dias', fechaCaja())});
 
 /* Productos: el catálogo vive en "productos" y la existencia se calcula sumando
    los movimientos de cada equipo ("stock"), así dos equipos nunca se pisan. */
@@ -229,10 +229,31 @@ function sugerirSueltos(list){
 function saveDoc(coll, obj){ Store.put(coll, obj.id, obj); }
 function delDoc(coll, id){ Store.del(coll, id); }
 function saveCfg(){ Store.put('config', 'tienda', S.cfg); }
-function blankDia(){ return {fecha:S.hoy, turno:null, movs:[], cortes:[], entradas:[], ajustes:[]}; }
-function editDia(fn){ const d = structuredClone(S.dia || blankDia()); d.fecha = S.hoy; for (const k of ['movs','cortes','entradas','ajustes','conv']) if (!Array.isArray(d[k])) d[k] = []; fn(d); Store.put('dias', S.hoy, d); }
+/* Día de la caja: un turno abierto sigue abierto aunque cambie la fecha o se apague el equipo,
+   hasta que se haga su corte. Mientras tanto, ventas y movimientos se suman a ese turno. */
+function fechaCaja(){
+  if (S.fcSel){ if (Store.get('dias', S.fcSel)?.turno?.abierto) return S.fcSel; S.fcSel = null; }
+  if (Store.get('dias', S.hoy)?.turno?.abierto) return S.hoy;
+  let f = null; for (const [k, d] of M('dias')) if (k < S.hoy && d?.turno?.abierto && (!f || k > f)) f = k;
+  return f || S.hoy;
+}
+/* Turnos de otros días que quedaron abiertos sin corte (p. ej. si ya se abrió otro hoy) */
+function turnosSinCorte(){ const fc = fechaCaja(); return [...M('dias')].filter(([k, d]) => k !== fc && k <= S.hoy && d?.turno?.abierto).sort((a,b)=>a[0].localeCompare(b[0])); }
+function avisoCaja(){
+  const fc = fechaCaja(), tu = turnoAbierto(); let h = '';
+  if (S.fcSel && tu) h += `<div class="banner warn"><p>Estás en el <b>turno ${tu.num} del ${fechaCorta(fc)}</b>, que quedó sin corte. Haz su corte en <b>Caja y corte</b>; lo que vendas ahora se sumaría a ese turno.</p><button class="btn sm" id="fcVolver">Volver al turno de hoy</button></div>`;
+  else if (tu && fc !== S.hoy) h += `<div class="banner"><p><b>La caja sigue abierta desde el ${fechaCorta(fc)}</b> (turno ${tu.num}, desde las ${hhmm(tu.inicio)}). Las ventas se suman a ese turno hasta que hagas el corte.</p></div>`;
+  if (admin() && !S.fcSel) for (const [f, d] of turnosSinCorte()) h += `<div class="banner warn"><p>Quedó <b>sin corte el turno ${d.turno.num} del ${fechaCorta(f)}</b> (abierto desde las ${hhmm(d.turno.inicio)}, vendido ${money(datosCorte(f, d.turno.num)?.total || 0)}).</p><button class="btn sm" data-fcsel="${f}">Hacer su corte</button></div>`;
+  return h;
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-fcsel]'); if (b){ S.fcSel = b.dataset.fcsel; bit('caja', `Retomó el turno sin corte del ${fechaCorta(S.fcSel)} para cerrarlo`); showView('caja'); renderAll(); return; }
+  if (e.target.closest('#fcVolver')){ S.fcSel = null; renderAll(); }
+});
+function blankDia(){ return {fecha:fechaCaja(), turno:null, movs:[], cortes:[], entradas:[], ajustes:[]}; }
+function editDia(fn){ const f = fechaCaja(); const d = structuredClone(Store.get('dias', f) || blankDia()); d.fecha = f; for (const k of ['movs','cortes','entradas','ajustes','conv']) if (!Array.isArray(d[k])) d[k] = []; fn(d); Store.put('dias', f, d); }
 function ticketsDe(a, b){ const out = [], can = M('cancelaciones'); for (const c of M('tickets').values()){ if (c.fecha < a || c.fecha > b) continue; for (const t of (c.tickets||[])){ const k = can.get(t.id); out.push(k ? {...t, fecha:c.fecha, x:1, xt:k.xt} : {...t, fecha:c.fecha}); } } return out.sort((x,y)=>x.t.localeCompare(y.t)); }
-function todayTickets(){ return ticketsDe(S.hoy, S.hoy); }
+function todayTickets(){ const f = fechaCaja(); return ticketsDe(f, f); }
 function turnoAbierto(){ return S.dia && S.dia.turno && S.dia.turno.abierto ? S.dia.turno : null; }
 function salidaCaja(monto, concepto, emp, k){ const tu = turnoAbierto(); if (!tu) return false; bit('caja', `Sacó ${money(r2(monto))} de la caja: ${concepto}`); editDia(d => d.movs.push({id:uid(), t:new Date().toISOString(), tu:tu.num, tipo:'salida', monto:r2(monto), concepto, modo:S.modo, ...(emp ? {e:emp} : {}), ...(k ? {k} : {})})); return true; }
 /* Desglose por empresa de un grupo de tickets y movimientos de caja */
@@ -306,7 +327,7 @@ function renderCart(){
   const n = L.reduce((a,l)=>a+(l.p.unidad==='kg'?1:l.q),0);
   $('#cartTotal').textContent = money(cartTotal());
   $('#artCount').textContent = `${r3(n)} ${n===1?'artículo':'artículos'}`;
-  $('#folioLbl').textContent = multi() ? `Venta ${new Set(todayTickets().map(t => t.g || t.id)).size+1} · ${S.hoy}` : `Folio ${todayTickets().length+1} · ${S.hoy}`;
+  $('#folioLbl').textContent = multi() ? `Venta ${new Set(todayTickets().map(t => t.g || t.id)).size+1} · ${fechaCaja()}` : `Folio ${todayTickets().length+1} · ${fechaCaja()}`;
   // si la venta trae productos de las dos empresas, se ve cuánto es de cada una
   const sub = {}; for (const l of L) sub[l.e] = r2((sub[l.e]||0) + l.imp);
   const ce = $('#cartEmp'), ks = EMP_IDS.filter(id => id in sub);
@@ -601,11 +622,11 @@ function registrarVenta(pago, recibido){
     const folio = (multi() ? hoy.filter(x => empId(x.e) === e).length : hoy.length) + 1;
     return { id:uid(), f:folio, t:now, tu:tu.num, items:its, total, costo, pago, rec: g ? total : rec, cam: g ? 0 : cam, x:0, eq:DEV, modo:S.modo, e, ...(g ? {g, gn:emps.length, gt:gtotal, grec:rec, gcam:cam} : {}) };
   });
-  const pre = `${S.hoy}_${DEV}_`;
+  const fc = fechaCaja(), pre = `${fc}_${DEV}_`;
   const mine = [...M('tickets').entries()].filter(([k]) => k.startsWith(pre)).sort((a,b)=>a[1].n-b[1].n);
   let id, data; const last = mine[mine.length-1];
   if (last && (last[1].tickets||[]).length + nuevos.length <= 80){ id = last[0]; data = {...last[1], tickets:[...(last[1].tickets||[]), ...nuevos]}; }
-  else { id = pre + uid(); data = {fecha:S.hoy, n:Date.now(), eq:DEV, tickets:nuevos}; }
+  else { id = pre + uid(); data = {fecha:fc, n:Date.now(), eq:DEV, tickets:nuevos}; }
   Store.put('tickets', id, data);
   // si no alcanzan las piezas sueltas, se abre una caja automáticamente
   const usa = new Map(); for (const i of items){ if (i.v) continue; for (const c of (i.rc || [{p:i.p, q:i.q}])) usa.set(c.p, r3((usa.get(c.p)||0) + c.q)); }
@@ -613,12 +634,12 @@ function registrarVenta(pago, recibido){
   for (const i of items){ if (i.v) continue; if (i.rc){ for (const c of i.rc) P.addStock(c.p, -c.q, c.q); P.addStock(i.p, 0, i.q); } else P.addStock(i.p, -i.q, i.q); }
   S.cart = []; S.mayTicket = false; saveCart();
   renderAll();
-  return nuevos.map(t => ({...t, fecha:S.hoy}));
+  return nuevos.map(t => ({...t, fecha:fc}));
 }
 /* Datos de cobro de una venta (uno o varios tickets ligados) */
 const ventaPago = tk => { const t = tk[0]; return t.g ? {total:t.gt, rec:t.grec, cam:t.gcam, pago:t.pago} : {total:t.total, rec:t.rec, cam:t.cam, pago:t.pago}; };
 const grupoDe = t => t.g ? todayTicketsOf(t.fecha).filter(x => x.g === t.g) : [t];
-const todayTicketsOf = f => ticketsDe(f || S.hoy, f || S.hoy);
+const todayTicketsOf = f => ticketsDe(f || fechaCaja(), f || fechaCaja());
 function exitoModal(tk){
   const v = ventaPago(tk);
   const etiqueta = `Venta ${numVenta(tk[0])} registrada`;
@@ -867,7 +888,7 @@ function prodModal(init={}, done){
 /* ================= caja y corte ================= */
 function renderCajaCerrada(){
   const box = $('#cajaCerrada');
-  if (turnoAbierto()){ box.innerHTML = ''; return; }
+  if (turnoAbierto()){ box.innerHTML = avisoCaja(); return; }
   const n = (S.dia?.cortes||[]).length;
   box.innerHTML = `<div class="banner warn"><p><b>La caja está cerrada.</b> ${n?'Ya se hizo '+n+' corte'+(n>1?'s':'')+' hoy. Abre otro turno para seguir vendiendo.':'Ábrela con el dinero que hay en el cajón para empezar a vender.'}</p>
     <label class="row small" style="gap:6px">Fondo <input type="number" id="fondoIni" value="${num(S.cfg.fondo)}" min="0" step="any" style="width:110px;font-family:var(--f-mono)" aria-label="Fondo inicial"></label>
@@ -883,14 +904,14 @@ function abrirCaja(fondo){
 function renderCaja(){
   const tu = turnoAbierto(), cols = $('#cajaCols');
   if (!tu){
-    cols.innerHTML = `<div class="card stack"><h3>Caja cerrada</h3><p class="muted">Abre un turno para registrar ventas y movimientos de efectivo.</p>
+    cols.innerHTML = avisoCaja() + `<div class="card stack"><h3>Caja cerrada</h3><p class="muted">Abre un turno para registrar ventas y movimientos de efectivo.</p>
       <div class="row"><label class="field" style="max-width:180px"><span>Fondo inicial</span><input type="number" id="fondoIni2" value="${num(S.cfg.fondo)}" min="0" step="any"></label><button class="btn primary" id="btnAbrir2" style="align-self:flex-end">Abrir caja</button></div></div>` + (admin()?cortesCard():'');
     $('#btnAbrir2').onclick = () => abrirCaja(num($('#fondoIni2').value));
   } else {
     const r = resumenTurno(tu);
     const resumen = admin() ? `
       <div class="card stack">
-        <div class="spread"><h3>Turno ${tu.num}</h3><span class="chip ok">Abierta desde ${hhmm(tu.inicio)}</span></div>
+        <div class="spread"><h3>Turno ${tu.num}</h3><span class="chip ok">Abierta desde ${fechaCaja()!==S.hoy?fechaCorta(fechaCaja())+' ':''}${hhmm(tu.inicio)}</span></div>
         <div class="sum">
           <span>Fondo inicial</span><span class="num">${money(r.fondo)}</span>
           <span>Ventas en efectivo</span><span class="num">${money(r.ef)}</span>
@@ -906,10 +927,10 @@ function renderCaja(){
         ${multi() ? empDesglose(r.pe) : ''}
       </div>` : `
       <div class="card stack">
-        <div class="spread"><h3>Turno ${tu.num}</h3><span class="chip ok">Abierta desde ${hhmm(tu.inicio)}</span></div>
+        <div class="spread"><h3>Turno ${tu.num}</h3><span class="chip ok">Abierta desde ${fechaCaja()!==S.hoy?fechaCorta(fechaCaja())+' ':''}${hhmm(tu.inicio)}</span></div>
         <div class="sum"><span>Ventas registradas</span><span class="num">${r.ventas}</span><span>Fondo con el que abriste</span><span class="num">${money(r.fondo)}</span></div>
       </div>`;
-    cols.innerHTML = resumen + `
+    cols.innerHTML = avisoCaja() + resumen + `
       <div class="card stack">
         <h3>Meter o sacar efectivo</h3>
         <p class="muted small">Por ejemplo: pago a un repartidor, cambio que trajeron, un retiro.</p>
@@ -969,13 +990,13 @@ function empDesglose(pe){
 function cortesCard(){
   const cs = S.dia?.cortes||[];
   return `<div class="card stack" id="corteRepCard"><div class="spread"><h3>Reporte de corte</h3>
-      <label class="row small" style="gap:6px">Día <input type="date" id="crFecha" value="${S.hoy}" max="${S.hoy}" style="width:auto"></label></div>
+      <label class="row small" style="gap:6px">Día <input type="date" id="crFecha" value="${fechaCaja()}" max="${S.hoy}" style="width:auto"></label></div>
     <div id="crLista"></div></div>`;
 }
 function cortesDe(fecha){
-  const d = fecha === S.hoy ? S.dia : M('dias').get(fecha);
+  const d = Store.get('dias', fecha);
   const cs = (d?.cortes||[]).slice().sort((a,b)=>a.tu-b.tu);
-  const tu = fecha === S.hoy ? turnoAbierto() : null;
+  const tu = d?.turno?.abierto ? d.turno : null;
   return {d, cs, tu};
 }
 function renderCortesLista(){
@@ -984,7 +1005,7 @@ function renderCortesLista(){
   if (!cs.length && !tu){ box.innerHTML = '<p class="muted small">No hay cortes ese día.</p>'; return; }
   box.innerHTML = `<div class="tablewrap"><table><thead><tr><th>Turno</th><th>Horario</th><th class="r">Vendido</th><th class="r">Diferencia</th><th></th></tr></thead><tbody>
     ${cs.map(c=>`<tr><td>${c.tu}${c.ciego?' <span class="chip">ciego</span>':''}</td><td class="mono">${hhmm(c.inicio)}–${hhmm(c.fin)}</td><td class="r num">${money(c.total)}</td><td class="r dif ${c.dif<0?'neg':c.dif>0?'pos':''}">${c.dif>0?'+':''}${money(c.dif)}</td><td class="r"><button class="btn sm" data-crep="${c.tu}">Ver reporte</button></td></tr>`).join('')}
-    ${tu?`<tr><td>${tu.num} <span class="chip ok">abierto</span></td><td class="mono">${hhmm(tu.inicio)}–ahora</td><td class="r num">${money(resumenTurno(tu).total)}</td><td class="r muted">—</td><td class="r"><button class="btn sm" data-crep="${tu.num}">Ver avance</button></td></tr>`:''}
+    ${tu?`<tr><td>${tu.num} <span class="chip ok">abierto</span></td><td class="mono">${hhmm(tu.inicio)}–ahora</td><td class="r num">${money(datosCorte(fecha, tu.num)?.total || 0)}</td><td class="r muted">—</td><td class="r"><button class="btn sm" data-crep="${tu.num}">Ver avance</button></td></tr>`:''}
     </tbody></table></div>`;
 }
 document.addEventListener('change', e => { if (e.target.id === 'crFecha') renderCortesLista(); });
@@ -1824,9 +1845,9 @@ function renderVivo(){
   const split = multi() && !empF() ? EMP_IDS.map(id => `${esc(empCorto(id))} ${money(ok.filter(t=>empId(t.e)===id).reduce((s,t)=>s+t.total,0))}`).join(' · ') : '';
   $('#vivoLbl').textContent = last ? `Última venta a las ${hhmm(last.t)}` : 'Sin ventas todavía';
   $('#vivo').innerHTML = `
-    <div class="kpi hl"><div class="lbl">Vendido hoy${empF()?' · '+esc(empCorto(empF())):''}</div><div class="v">${money(total)}</div><div class="d">${nv} ventas${split?'<br>'+split:''}</div></div>
+    <div class="kpi hl"><div class="lbl">Vendido ${fechaCaja()!==S.hoy?'en el turno desde el '+fechaCorta(fechaCaja()):'hoy'}${empF()?' · '+esc(empCorto(empF())):''}</div><div class="v">${money(total)}</div><div class="d">${nv} ventas${split?'<br>'+split:''}</div></div>
     <div class="kpi"><div class="lbl">Ganancia hoy</div><div class="v">${money(util)}</div></div>
-    <div class="kpi"><div class="lbl">Efectivo en caja${multi()?' (las dos)':''}</div><div class="v">${r?money(r.esperado):'—'}</div><div class="d">${r?`Turno ${tu.num} abierto desde ${hhmm(tu.inicio)}`:'Caja cerrada'}</div></div>
+    <div class="kpi"><div class="lbl">Efectivo en caja${multi()?' (las dos)':''}</div><div class="v">${r?money(r.esperado):'—'}</div><div class="d">${r?`Turno ${tu.num} abierto desde ${fechaCaja()!==S.hoy?fechaCorta(fechaCaja())+' ':''}${hhmm(tu.inicio)}`:'Caja cerrada'}</div></div>
     <div class="kpi"><div class="lbl">Por resurtir</div><div class="v">${low}</div><div class="d">productos en su mínimo</div></div>`;
 }
 $('#btnExportVentas').onclick = () => {
