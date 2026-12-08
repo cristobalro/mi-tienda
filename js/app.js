@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.5.3';
+const APP_VERSION = '1.5.4';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -66,13 +66,13 @@ function bit(area, txt, {imp=false, motivo='', det='', k='', rol='', aut=false}=
   if (S.view === 'historial') renderAll();
 }
 /* Pide motivo y/o PIN del administrador. Devuelve {motivo} o null si se cancela. */
-function pedirPin({titulo='Autorización del administrador', texto='', motivo=false, pin=true, accion='', boton='Aceptar'}={}){
+function pedirPin({titulo='Autorización del administrador', texto='', motivo=false, pin=true, accion='', boton='Aceptar', ph='Ej. el cliente ya no lo quiso'}={}){
   const conPin = pin && hayPin();
   if (!conPin && !motivo) return Promise.resolve({motivo:''});
   return new Promise(res => {
     const m = openModal(`<div class="modal-h"><h2>${esc(titulo)}</h2><button class="btn ghost" data-close aria-label="Cerrar">✕</button></div>
       <div class="stack">${texto?`<p class="muted small">${texto}</p>`:''}
-      ${motivo?`<label class="field"><span>Motivo (queda en el historial)</span><input type="text" id="pinMot" maxlength="140" autocomplete="off" autofocus placeholder="Ej. el cliente ya no lo quiso"></label>`:''}
+      ${motivo?`<label class="field"><span>Motivo (queda en el historial)</span><input type="text" id="pinMot" maxlength="140" autocomplete="off" autofocus placeholder="${esc(ph)}"></label>`:''}
       ${conPin?`<label class="field"><span>PIN del administrador</span><input type="password" id="pinIn" inputmode="numeric" autocomplete="off" ${motivo?'':'autofocus'}></label>`:''}
       <div class="small" id="pinErr" role="alert" style="color:var(--bad)"></div></div>
       <div class="modal-f"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="pinOk">${esc(boton)}</button></div>`, {onClose: () => res(null)});
@@ -309,18 +309,31 @@ function dispVenta(pid, u = new Map()){
   const b = cajaDe(pid), cajas = b ? Math.max(0, Math.floor(num(b.existencia) - (u.get(b.id)||0) + 1e-9)) : 0;
   return r3(Math.max(0, num(p.existencia)) + cajas*num(b?.abre?.n || 0));
 }
+// productos que el administrador autorizó vender sin existencia en la venta en curso
+S.autEx = new Set();
 function faltantes(cart){ const u = usoCarrito(cart), out = [];
-  for (const [pid, q] of u){ const hay = dispVenta(pid, u); if (q > hay + 1e-9) out.push({p:S.prods.get(pid), q, hay}); } return out; }
-function avisaFalta(f, p){
-  const x = f[0]; S.ult = {id:(p || x.p).id, bloq:1};
+  for (const [pid, q] of u){ if (S.autEx.has(pid)) continue; const hay = dispVenta(pid, u); if (q > hay + 1e-9) out.push({p:S.prods.get(pid), q, hay}); } return out; }
+function avisaFalta(f, p, retry){
+  const x = f[0]; S.ult = {id:(p || x.p).id, bloq:1}; S.pendAut = {f, retry};
   toast(`Sin existencia: ${x.p.nombre} (hay ${qtyFmt(x.hay, x.p.unidad)} en el sistema)`); errBeep(); renderCart();
 }
 // ¿cabe el carrito nuevo? solo revisa lo que usa el producto que se está agregando
-function revisaExist(nuevo, p){
+function revisaExist(nuevo, p, retry){
   if (!p || p.id === 'varios') return true;
   const usa = usoCarrito([{id:p.id, q:1}]), f = faltantes(nuevo).filter(x => usa.has(x.p.id));
-  if (!f.length) return true; avisaFalta(f, p); return false;
+  if (!f.length) return true; avisaFalta(f, p, retry); return false;
 }
+/* Vender sin existencia: el administrador directo con motivo, la caja con su PIN */
+async function autorizarSinExist(){
+  const pa = S.pendAut; if (!pa) return;
+  const lista = pa.f.map(x => `<b>${esc(x.p.nombre)}</b> (hay ${qtyFmt(x.hay, x.p.unidad)} en el sistema)`).join(', ');
+  const r = await pedirPin({titulo:'Vender sin existencia', texto:`${lista}. La existencia quedará en negativo; después ajusta el inventario. Queda registrado en el Historial.`, motivo:true, accion:'vender sin existencia', boton:'Autorizar', ph:'Ej. llegó mercancía que no se ha capturado'});
+  if (!r) return;
+  for (const x of pa.f){ S.autEx.add(x.p.id); bit('venta', `Autorizó vender "${x.p.nombre}" sin existencia (había ${qtyFmt(x.hay, x.p.unidad)} en el sistema)`, {imp:true, k:'sinexist', motivo:r.motivo, aut:!admin()}); }
+  S.pendAut = null; if (S.ult) S.ult = {id:S.ult.id};
+  toast('Autorizado para esta venta'); if (pa.retry) pa.retry(); else renderCart();
+}
+document.addEventListener('click', e => { if (e.target.closest('#btnAutEx')) autorizarSinExist(); });
 // venta promedio por día de los últimos 30 días (o desde la primera venta, si la tienda lleva menos); cuenta lo usado en preparados
 function ventaDiaria(pid){
   let q = 0, ini = S.hoy; for (const c of M('tickets').values()) if (c.fecha && c.fecha < ini) ini = c.fecha;
@@ -332,6 +345,7 @@ function ventaDiaria(pid){
 function renderStock(){
   const box = $('#stockBox'); if (!box) return;
   const p = S.ult && S.prods.get(S.ult.id);
+  if (!S.cart.length && !(S.ult && S.ult.bloq)) S.autEx.clear();
   if (!p || (!S.ult.bloq && !S.cart.some(l => l.id === p.id && !l.snap))){ box.hidden = true; return; }
   const u = usoCarrito(S.cart), prep = esPrep(p), un = p.unidad;
   const quedan = prep ? Math.max(0, Math.min(...p.receta.map(r => num(r.q) > 0 ? Math.floor((dispVenta(r.p, u) - (u.get(r.p)||0))/num(r.q) + 1e-9) : Infinity)))
@@ -339,9 +353,11 @@ function renderStock(){
   const enVenta = S.cart.filter(l => l.id === p.id && !l.snap).reduce((a,l)=>a+l.q, 0);
   const hay = prep ? r3(quedan + enVenta) : dispVenta(p.id), b = !prep && cajaDe(p.id);
   const vd = ventaDiaria(p.id), dias = vd > 0 ? quedan / vd : null;
-  const nivel = S.ult.bloq || quedan <= 0 ? 'bad' : dias !== null && dias < 7 ? 'warn' : 'ok';
+  const aut = !S.ult.bloq && (S.autEx.has(p.id) || (prep && p.receta.some(r => S.autEx.has(r.p))));
+  const nivel = aut ? 'warn' : S.ult.bloq || quedan <= 0 ? 'bad' : dias !== null && dias < 7 ? 'warn' : 'ok';
   const dTxt = d => d < 1 ? 'menos de 1 día' : `unos ${Math.floor(d)} día${Math.floor(d)>1?'s':''}`;
-  const msg = S.ult.bloq ? `<b>No se puede vender más:</b> ${quedan > 0 ? 'solo quedan '+qtyFmt(quedan, un) : 'ya no hay en el sistema'}. Si sí hay en el anaquel, avisa al administrador para que ajuste el inventario.`
+  const msg = aut ? `<b>Se vende sin existencia (autorizado).</b> Ajusta el inventario de este producto.`
+    : S.ult.bloq ? `<b>No se puede vender más:</b> ${quedan > 0 ? 'solo quedan '+qtyFmt(quedan, un) : 'ya no hay en el sistema'}. Si sí hay en el anaquel, el administrador puede autorizar la venta. <button class="btn sm" id="btnAutEx" style="margin-left:6px">${admin() ? 'Vender sin existencia' : 'Autorizar con PIN'}</button>`
     : quedan <= 0 ? `<b>Es lo último que hay.</b> Avisa para resurtir.`
     : dias !== null && dias < 7 ? `<b>⚠ Alcanza para ${dTxt(dias)}</b> (se venden ${qtyFmt(r2(vd), un)} al día). Avisa para resurtir.`
     : dias !== null ? `Alcanza para ${dTxt(dias)}.` : 'Sin ventas en los últimos 30 días.';
@@ -355,7 +371,7 @@ function addToCart(p, q){
   if (!p) return;
   const line = S.cart.find(l => l.id === p.id && p.unidad !== 'kg' && !l.snap);
   const nuevo = line ? S.cart.map(l => l === line ? {...l, q:r3(l.q + q)} : l) : [...S.cart, {id:p.id, q:r3(q)}];
-  if (!revisaExist(nuevo, p)) return;
+  if (!revisaExist(nuevo, p, () => addToCart(p, q))) return;
   S.ult = {id:p.id};
   if (line) line.q = r3(line.q + q); else S.cart.push({id:p.id, q:r3(q)});
   saveCart(); renderCart(); beep();
@@ -403,7 +419,7 @@ function bitQuita(i, q){ const d = lineaDesc(i); if (!d) return; const qq = q ??
   bit('venta', `Quitó ${qtyFmt(qq, d.u)} de "${d.n}" de la venta en curso (${money(r2(d.pr*qq))})`, {k:'quita', imp:!admin()}); }
 $('#lines').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
-  if (b.dataset.inc){ const l = S.cart[+b.dataset.inc]; if (!l.snap){ const p = S.prods.get(l.id); if (!revisaExist(S.cart.map(x => x === l ? {...x, q:x.q+1} : x), p)) return; S.ult = {id:l.id}; } l.q++; }
+  if (b.dataset.inc){ const l = S.cart[+b.dataset.inc]; if (!l.snap){ const p = S.prods.get(l.id); if (!revisaExist(S.cart.map(x => x === l ? {...x, q:x.q+1} : x), p, () => { l.q++; S.ult = {id:l.id}; saveCart(); renderCart(); })) return; S.ult = {id:l.id}; } l.q++; }
   else if (b.dataset.dec){ const l = S.cart[+b.dataset.dec]; bitQuita(+b.dataset.dec, 1); l.q = Math.max(0, l.q-1); if (!l.q) S.cart.splice(+b.dataset.dec,1); }
   else if (b.dataset.del){ bitQuita(+b.dataset.del); S.cart.splice(+b.dataset.del,1); }
   else if (b.dataset.gr){ const i = +b.dataset.gr; const p = S.prods.get(S.cart[i].id); if (p) granelModal(p, i); return; }
@@ -415,7 +431,7 @@ $('#lines').addEventListener('change', e => {
   const q = Math.max(0, Math.round(num(e.target.value)));
   if (S.cart[+i] && q < S.cart[+i].q) bitQuita(+i, r3(S.cart[+i].q - q));
   const l = S.cart[+i];
-  if (l && q > l.q && !l.snap && !revisaExist(S.cart.map(x => x === l ? {...x, q} : x), S.prods.get(l.id))) return;
+  if (l && q > l.q && !l.snap && !revisaExist(S.cart.map(x => x === l ? {...x, q} : x), S.prods.get(l.id), () => { l.q = q; S.ult = {id:l.id}; saveCart(); renderCart(); })){ renderCart(); return; }
   if (l && !l.snap) S.ult = {id:l.id};
   if (!q) S.cart.splice(+i,1); else S.cart[+i].q = q;
   saveCart(); renderCart();
@@ -627,7 +643,7 @@ function granelModal(p, idx){
   $$('[data-close]', m).forEach(b => b.onclick = closeModal);
   const ok = () => { const q = r3(num(kg.value)); if (q <= 0){ kg.focus(); return; }
     const nuevo = idx !== undefined ? S.cart.map((x,j) => j === idx ? {...x, q} : x) : [...S.cart, {id:p.id, q}];
-    if (!revisaExist(nuevo, p)){ closeModal(); return; }
+    if (!revisaExist(nuevo, p, () => { if (idx !== undefined) S.cart[idx].q = q; else S.cart.push({id:p.id, q}); S.ult = {id:p.id}; saveCart(); renderCart(); })){ closeModal(); return; }
     S.ult = {id:p.id};
     if (idx !== undefined) S.cart[idx].q = q; else S.cart.push({id:p.id, q});
     saveCart(); closeModal(); renderCart(); };
@@ -639,7 +655,7 @@ function cobrarModal(){
   if (!S.cart.length) return;
   if (relojBloquea()) return;
   if (!turnoAbierto()){ toast('Primero abre la caja con el fondo inicial.'); showView('vender'); $('#fondoIni')?.focus(); return; }
-  { const f = faltantes(S.cart); if (f.length){ avisaFalta(f); return; } }
+  { const f = faltantes(S.cart); if (f.length){ avisaFalta(f, null, cobrarModal); return; } }
   const total = cartTotal();
   let metodo = 'efectivo';
   const m = openModal(`
@@ -700,7 +716,7 @@ function registrarVenta(pago, recibido){
   const usa = new Map(); for (const i of items){ if (i.v) continue; for (const c of (i.rc || [{p:i.p, q:i.q}])) usa.set(c.p, r3((usa.get(c.p)||0) + c.q)); }
   for (const [pid, q] of usa){ const s = S.prods.get(pid), b = s && cajaDe(pid); if (!b) continue; const falta = q - num(s.existencia); if (falta > 0) desarmar(b, Math.ceil(falta/num(b.abre.n) - 1e-9), true); }
   for (const i of items){ if (i.v) continue; if (i.rc){ for (const c of i.rc) P.addStock(c.p, -c.q, c.q); P.addStock(i.p, 0, i.q); } else P.addStock(i.p, -i.q, i.q); }
-  S.cart = []; S.mayTicket = false; S.ult = null; saveCart();
+  S.cart = []; S.mayTicket = false; S.ult = null; S.pendAut = null; S.autEx.clear(); saveCart();
   renderAll();
   return nuevos.map(t => ({...t, fecha:fc}));
 }
