@@ -239,3 +239,9 @@ button.kpi{font:inherit;color:inherit;border:1px solid var(--line)}
 .kpi .v.neg{color:var(--bad)}
 .pf-sec{border:1px dashed var(--line);border-radius:var(--r);padding:10px 12px;gap:10px}
 .pf-sec[hidden],#pf_recBox[hidden],#pf_abreBox[hidden],#pf_exBox[hidden],#pf_abrePrBox[hidden],#pf_abreNomBox[hidden]{display:none}
+
+/* recuadro de existencias en la venta */
+.stockbox{margin:10px 16px 0;padding:8px 12px;border-radius:10px;border-left:4px solid var(--ok);background:var(--ok-soft);display:flex;flex-direction:column;gap:4px}
+.stockbox.warn{border-color:var(--warn);background:var(--warn-soft)}
+.stockbox.bad{border-color:var(--bad);background:var(--bad-soft)}
+.stockbox .spread{gap:8px}

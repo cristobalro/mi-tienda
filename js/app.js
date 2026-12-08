@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.5.2';
+const APP_VERSION = '1.5.3';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -295,9 +295,68 @@ Sync.merge = (coll, local, remote) => {
 
 /* ================= carrito ================= */
 function saveCart(){ ls.set('pos_carrito', {cart:S.cart, may:S.mayTicket}); }
+/* ===== existencias en la venta: no se vende lo que no hay ===== */
+// cuánto de cada producto usa un carrito (los preparados usan sus ingredientes)
+function usoCarrito(cart){
+  const u = new Map(), add = (pid, q) => u.set(pid, r3((u.get(pid)||0) + q));
+  for (const l of cart){ if (l.snap) continue; const p = S.prods.get(l.id); if (!p) continue;
+    if (esPrep(p)) for (const r of p.receta) add(r.p, num(r.q)*l.q); else add(p.id, l.q); }
+  return u;
+}
+// lo que se puede vender de un producto: lo suelto más las cajas cerradas que se abren solas
+function dispVenta(pid, u = new Map()){
+  const p = S.prods.get(pid); if (!p) return 0;
+  const b = cajaDe(pid), cajas = b ? Math.max(0, Math.floor(num(b.existencia) - (u.get(b.id)||0) + 1e-9)) : 0;
+  return r3(Math.max(0, num(p.existencia)) + cajas*num(b?.abre?.n || 0));
+}
+function faltantes(cart){ const u = usoCarrito(cart), out = [];
+  for (const [pid, q] of u){ const hay = dispVenta(pid, u); if (q > hay + 1e-9) out.push({p:S.prods.get(pid), q, hay}); } return out; }
+function avisaFalta(f, p){
+  const x = f[0]; S.ult = {id:(p || x.p).id, bloq:1};
+  toast(`Sin existencia: ${x.p.nombre} (hay ${qtyFmt(x.hay, x.p.unidad)} en el sistema)`); errBeep(); renderCart();
+}
+// ¿cabe el carrito nuevo? solo revisa lo que usa el producto que se está agregando
+function revisaExist(nuevo, p){
+  if (!p || p.id === 'varios') return true;
+  const usa = usoCarrito([{id:p.id, q:1}]), f = faltantes(nuevo).filter(x => usa.has(x.p.id));
+  if (!f.length) return true; avisaFalta(f, p); return false;
+}
+// venta promedio por día de los últimos 30 días (o desde la primera venta, si la tienda lleva menos); cuenta lo usado en preparados
+function ventaDiaria(pid){
+  let q = 0, ini = S.hoy; for (const c of M('tickets').values()) if (c.fecha && c.fecha < ini) ini = c.fecha;
+  const desde = ini > addDays(S.hoy, -29) ? ini : addDays(S.hoy, -29), nd = Math.round((parseYmd(S.hoy) - parseYmd(desde))/864e5) + 1;
+  for (const t of ticketsDe(desde, S.hoy)){ if (t.x) continue;
+    for (const i of t.items){ if (i.v) continue; if (i.p === pid) q += num(i.q); else if (i.rc) for (const c of i.rc) if (c.p === pid) q += num(c.q); } }
+  return q / nd;
+}
+function renderStock(){
+  const box = $('#stockBox'); if (!box) return;
+  const p = S.ult && S.prods.get(S.ult.id);
+  if (!p || (!S.ult.bloq && !S.cart.some(l => l.id === p.id && !l.snap))){ box.hidden = true; return; }
+  const u = usoCarrito(S.cart), prep = esPrep(p), un = p.unidad;
+  const quedan = prep ? Math.max(0, Math.min(...p.receta.map(r => num(r.q) > 0 ? Math.floor((dispVenta(r.p, u) - (u.get(r.p)||0))/num(r.q) + 1e-9) : Infinity)))
+    : Math.max(0, r3(dispVenta(p.id, u) - (u.get(p.id)||0)));
+  const enVenta = S.cart.filter(l => l.id === p.id && !l.snap).reduce((a,l)=>a+l.q, 0);
+  const hay = prep ? r3(quedan + enVenta) : dispVenta(p.id), b = !prep && cajaDe(p.id);
+  const vd = ventaDiaria(p.id), dias = vd > 0 ? quedan / vd : null;
+  const nivel = S.ult.bloq || quedan <= 0 ? 'bad' : dias !== null && dias < 7 ? 'warn' : 'ok';
+  const dTxt = d => d < 1 ? 'menos de 1 día' : `unos ${Math.floor(d)} día${Math.floor(d)>1?'s':''}`;
+  const msg = S.ult.bloq ? `<b>No se puede vender más:</b> ${quedan > 0 ? 'solo quedan '+qtyFmt(quedan, un) : 'ya no hay en el sistema'}. Si sí hay en el anaquel, avisa al administrador para que ajuste el inventario.`
+    : quedan <= 0 ? `<b>Es lo último que hay.</b> Avisa para resurtir.`
+    : dias !== null && dias < 7 ? `<b>⚠ Alcanza para ${dTxt(dias)}</b> (se venden ${qtyFmt(r2(vd), un)} al día). Avisa para resurtir.`
+    : dias !== null ? `Alcanza para ${dTxt(dias)}.` : 'Sin ventas en los últimos 30 días.';
+  box.className = 'stockbox ' + nivel; box.hidden = false;
+  box.innerHTML = `<div class="spread"><b class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.nombre)}</b>
+      <span class="mono small">${prep ? 'Alcanza para' : 'Existencia'} <b>${qtyFmt(hay, un)}</b>${b && num(b.existencia) > 0 ? ` <span class="muted">(con ${num(b.existencia)} caja${num(b.existencia)>1?'s':''})</span>` : ''} · quedan <b>${qtyFmt(quedan, un)}</b></span></div>
+    <div class="small">${msg}</div>`;
+}
+function errBeep(){ try { actx = actx || new (window.AudioContext||window.webkitAudioContext)(); const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = 220; g.gain.value = 0.06; o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.25); } catch {} }
 function addToCart(p, q){
   if (!p) return;
   const line = S.cart.find(l => l.id === p.id && p.unidad !== 'kg' && !l.snap);
+  const nuevo = line ? S.cart.map(l => l === line ? {...l, q:r3(l.q + q)} : l) : [...S.cart, {id:p.id, q:r3(q)}];
+  if (!revisaExist(nuevo, p)) return;
+  S.ult = {id:p.id};
   if (line) line.q = r3(line.q + q); else S.cart.push({id:p.id, q:r3(q)});
   saveCart(); renderCart(); beep();
   const last = $('#lines').lastElementChild; if (last && !line) last.scrollIntoView({block:'nearest'});
@@ -336,6 +395,7 @@ function renderCart(){
   $('#mayBox').hidden = !admin();
   $('#mayTicket').checked = S.mayTicket;
   $('#btnCobrar').disabled = !L.length;
+  renderStock();
 }
 function lineaDesc(i){ const l = S.cart[i]; const p = l && (l.snap || S.prods.get(l.id)); if (!p) return null;
   const pr = l.snap ? num(l.snap.precio) : l.pr != null ? num(l.pr) : precioLinea(p, l.q).precio; return {n:p.nombre, q:l.q, u:p.unidad, pr, imp:r2(pr*l.q)}; }
@@ -343,7 +403,7 @@ function bitQuita(i, q){ const d = lineaDesc(i); if (!d) return; const qq = q ??
   bit('venta', `Quitó ${qtyFmt(qq, d.u)} de "${d.n}" de la venta en curso (${money(r2(d.pr*qq))})`, {k:'quita', imp:!admin()}); }
 $('#lines').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
-  if (b.dataset.inc){ S.cart[+b.dataset.inc].q++; }
+  if (b.dataset.inc){ const l = S.cart[+b.dataset.inc]; if (!l.snap){ const p = S.prods.get(l.id); if (!revisaExist(S.cart.map(x => x === l ? {...x, q:x.q+1} : x), p)) return; S.ult = {id:l.id}; } l.q++; }
   else if (b.dataset.dec){ const l = S.cart[+b.dataset.dec]; bitQuita(+b.dataset.dec, 1); l.q = Math.max(0, l.q-1); if (!l.q) S.cart.splice(+b.dataset.dec,1); }
   else if (b.dataset.del){ bitQuita(+b.dataset.del); S.cart.splice(+b.dataset.del,1); }
   else if (b.dataset.gr){ const i = +b.dataset.gr; const p = S.prods.get(S.cart[i].id); if (p) granelModal(p, i); return; }
@@ -354,6 +414,9 @@ $('#lines').addEventListener('change', e => {
   const i = e.target.dataset.q; if (i === undefined) return;
   const q = Math.max(0, Math.round(num(e.target.value)));
   if (S.cart[+i] && q < S.cart[+i].q) bitQuita(+i, r3(S.cart[+i].q - q));
+  const l = S.cart[+i];
+  if (l && q > l.q && !l.snap && !revisaExist(S.cart.map(x => x === l ? {...x, q} : x), S.prods.get(l.id))) return;
+  if (l && !l.snap) S.ult = {id:l.id};
   if (!q) S.cart.splice(+i,1); else S.cart[+i].q = q;
   saveCart(); renderCart();
 });
@@ -563,6 +626,9 @@ function granelModal(p, idx){
   $$('[data-kg]', m).forEach(b => b.onclick = () => { kg.value = b.dataset.kg; kg.oninput(); });
   $$('[data-close]', m).forEach(b => b.onclick = closeModal);
   const ok = () => { const q = r3(num(kg.value)); if (q <= 0){ kg.focus(); return; }
+    const nuevo = idx !== undefined ? S.cart.map((x,j) => j === idx ? {...x, q} : x) : [...S.cart, {id:p.id, q}];
+    if (!revisaExist(nuevo, p)){ closeModal(); return; }
+    S.ult = {id:p.id};
     if (idx !== undefined) S.cart[idx].q = q; else S.cart.push({id:p.id, q});
     saveCart(); closeModal(); renderCart(); };
   $('#grOk', m).onclick = ok;
@@ -573,6 +639,7 @@ function cobrarModal(){
   if (!S.cart.length) return;
   if (relojBloquea()) return;
   if (!turnoAbierto()){ toast('Primero abre la caja con el fondo inicial.'); showView('vender'); $('#fondoIni')?.focus(); return; }
+  { const f = faltantes(S.cart); if (f.length){ avisaFalta(f); return; } }
   const total = cartTotal();
   let metodo = 'efectivo';
   const m = openModal(`
@@ -608,6 +675,7 @@ function cobrarModal(){
 function registrarVenta(pago, recibido){
   const tu = turnoAbierto(); if (!tu) return null;
   const L = cartLines(); if (!L.length) return null;
+  { const f = faltantes(S.cart); if (f.length){ closeModal(); avisaFalta(f); return null; } }
   const now = new Date().toISOString();
   const items = L.map(l => ({ p:l.snap?'varios':l.id, c:l.p.codigo||'', n:l.p.nombre, q:l.q, u:l.p.unidad==='kg'?'kg':'pza', pr:l.precio, co: !l.snap && esPrep(l.p) ? costoPrep(l.p) : num(l.p.costo), m:l.may?1:0, imp:l.imp, v:l.snap?1:0, e:l.e, ...(l.pe ? {lp:precioLinea(l.p, l.q).precio} : {}), ...(!l.snap && esPrep(l.p) ? {rc: l.p.receta.map(r => ({p:r.p, q:r3(num(r.q)*l.q)}))} : {}) }));
   const gtotal = r2(items.reduce((a,i)=>a+i.imp,0));
@@ -632,7 +700,7 @@ function registrarVenta(pago, recibido){
   const usa = new Map(); for (const i of items){ if (i.v) continue; for (const c of (i.rc || [{p:i.p, q:i.q}])) usa.set(c.p, r3((usa.get(c.p)||0) + c.q)); }
   for (const [pid, q] of usa){ const s = S.prods.get(pid), b = s && cajaDe(pid); if (!b) continue; const falta = q - num(s.existencia); if (falta > 0) desarmar(b, Math.ceil(falta/num(b.abre.n) - 1e-9), true); }
   for (const i of items){ if (i.v) continue; if (i.rc){ for (const c of i.rc) P.addStock(c.p, -c.q, c.q); P.addStock(i.p, 0, i.q); } else P.addStock(i.p, -i.q, i.q); }
-  S.cart = []; S.mayTicket = false; saveCart();
+  S.cart = []; S.mayTicket = false; S.ult = null; saveCart();
   renderAll();
   return nuevos.map(t => ({...t, fecha:fc}));
 }

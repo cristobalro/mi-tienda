@@ -75,6 +75,7 @@ También puedes llenar la **plantilla** (Productos → *Descargar plantilla*).
 |---|---|
 | Al abrir | **Abrir caja** con el fondo del cajón. |
 | Vender | Escanea o escribe el nombre → `Enter`. `3*código` agrega 3 piezas. `F2` o `Enter` vacío cobra. |
+| Existencias al vender | Al agregar un producto aparece un recuadro con su **existencia** y cuántas **quedan** después de la venta. **Amarillo:** alcanza para menos de una semana según lo vendido en los últimos 30 días; avisa para resurtir. **Rojo:** ya no hay. El sistema **no deja vender** más de lo que hay (cuenta las cajas cerradas que se abren solas y los ingredientes de los preparados). Si sí hay en el anaquel, el administrador debe ajustar el inventario. |
 | Granel | Toca el producto por kilo y escribe kilos **o** el importe en pesos. |
 | Producto sin registrar | *Vender como Varios*; queda marcado en el reporte para darlo de alta. |
 | Pago a proveedor / retiro | **Caja y corte** → *Meter o sacar efectivo*. |
