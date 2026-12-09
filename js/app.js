@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.5.4';
+const APP_VERSION = '1.5.5';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -190,7 +190,21 @@ const P = {
 const esPrep = p => !!(p && p.tipo === 'prep' && Array.isArray(p.receta) && p.receta.length);
 function costoPrep(p){ return r2((p.receta||[]).reduce((a,r)=>{ const c = S.prods.get(r.p); return a + (c ? P.costoRef(c) : 0)*num(r.q); },0) + (p.extras||[]).reduce((a,x)=>a+num(x.c),0)); }
 function dispPrep(p){ let m = Infinity; for (const r of (p.receta||[])){ const c = S.prods.get(r.p); if (!c) return 0; if (num(r.q) > 0) m = Math.min(m, Math.floor(num(c.existencia)/num(r.q) + 1e-9)); } return m === Infinity ? 0 : Math.max(0, m); }
-const cajaDe = pid => P.all().find(b => b.abre && b.abre.p === pid && num(b.abre.n) > 0);
+// cajas que se abren en este producto (puede haber varias: cajetilla de 20, de 14, cartón…), la más chica primero
+const cajasDe = pid => P.all().filter(b => b.abre && b.abre.p === pid && num(b.abre.n) > 0 && b.id !== pid).sort((a,b) => num(a.abre.n) - num(b.abre.n));
+const cajaDe = pid => cajasDe(pid)[0];
+/* Abre las cajas necesarias (y si hace falta, las cajas de esas cajas) para tener 'need' de pid */
+function asegurar(pid, need, auto = true, seen = new Set()){
+  seen = new Set(seen).add(pid); let k0 = 0;
+  for (const b0 of cajasDe(pid)){
+    if (seen.has(b0.id)) continue;
+    const falta = need - num(S.prods.get(pid)?.existencia); if (falta <= 1e-9) break;
+    const k = Math.ceil(falta / num(b0.abre.n) - 1e-9);
+    asegurar(b0.id, k, auto, seen);
+    k0 += desarmar(S.prods.get(b0.id), k, auto);
+  }
+  return k0;
+}
 /* Abre k cajas en piezas sueltas: sale de la caja, entra al suelto con su costo por pieza */
 function desarmar(box, k=1, auto=false){
   const n = num(box?.abre?.n), s = box && S.prods.get(box.abre.p); if (!s || n <= 0) return 0;
@@ -304,10 +318,13 @@ function usoCarrito(cart){
   return u;
 }
 // lo que se puede vender de un producto: lo suelto más las cajas cerradas que se abren solas
-function dispVenta(pid, u = new Map()){
+// lo que se puede vender de un producto: lo suelto (si está en negativo, se descuenta) más las cajas cerradas que se abren solas
+function dispVenta(pid, u = new Map(), seen = null){
   const p = S.prods.get(pid); if (!p) return 0;
-  const b = cajaDe(pid), cajas = b ? Math.max(0, Math.floor(num(b.existencia) - (u.get(b.id)||0) + 1e-9)) : 0;
-  return r3(Math.max(0, num(p.existencia)) + cajas*num(b?.abre?.n || 0));
+  const root = !seen; seen = new Set(seen || []).add(pid);
+  let tot = num(p.existencia) - (root ? 0 : (u.get(pid)||0));
+  for (const b of cajasDe(pid)) if (!seen.has(b.id)) tot += Math.floor(Math.max(0, dispVenta(b.id, u, seen)) + 1e-9) * num(b.abre.n);
+  return r3(root ? Math.max(0, tot) : tot);
 }
 // productos que el administrador autorizó vender sin existencia en la venta en curso
 S.autEx = new Set();
@@ -351,7 +368,7 @@ function renderStock(){
   const quedan = prep ? Math.max(0, Math.min(...p.receta.map(r => num(r.q) > 0 ? Math.floor((dispVenta(r.p, u) - (u.get(r.p)||0))/num(r.q) + 1e-9) : Infinity)))
     : Math.max(0, r3(dispVenta(p.id, u) - (u.get(p.id)||0)));
   const enVenta = S.cart.filter(l => l.id === p.id && !l.snap).reduce((a,l)=>a+l.q, 0);
-  const hay = prep ? r3(quedan + enVenta) : dispVenta(p.id), b = !prep && cajaDe(p.id);
+  const hay = prep ? r3(quedan + enVenta) : dispVenta(p.id), nCajas = prep ? 0 : cajasDe(p.id).reduce((a,x) => a + Math.max(0, Math.floor(num(x.existencia))), 0);
   const vd = ventaDiaria(p.id), dias = vd > 0 ? quedan / vd : null;
   const aut = !S.ult.bloq && (S.autEx.has(p.id) || (prep && p.receta.some(r => S.autEx.has(r.p))));
   const nivel = aut ? 'warn' : S.ult.bloq || quedan <= 0 ? 'bad' : dias !== null && dias < 7 ? 'warn' : 'ok';
@@ -363,7 +380,7 @@ function renderStock(){
     : dias !== null ? `Alcanza para ${dTxt(dias)}.` : 'Sin ventas en los últimos 30 días.';
   box.className = 'stockbox ' + nivel; box.hidden = false;
   box.innerHTML = `<div class="spread"><b class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.nombre)}</b>
-      <span class="mono small">${prep ? 'Alcanza para' : 'Existencia'} <b>${qtyFmt(hay, un)}</b>${b && num(b.existencia) > 0 ? ` <span class="muted">(con ${num(b.existencia)} caja${num(b.existencia)>1?'s':''})</span>` : ''} · quedan <b>${qtyFmt(quedan, un)}</b></span></div>
+      <span class="mono small">${prep ? 'Alcanza para' : 'Existencia'} <b>${qtyFmt(hay, un)}</b>${nCajas > 0 ? ` <span class="muted">(con ${nCajas} caja${nCajas>1?'s':''})</span>` : ''}${!prep && num(p.existencia) < 0 ? ` <span class="chip bad">sueltos en ${qtyFmt(num(p.existencia), un)}</span>` : ''} · quedan <b>${qtyFmt(quedan, un)}</b></span></div>
     <div class="small">${msg}</div>`;
 }
 function errBeep(){ try { actx = actx || new (window.AudioContext||window.webkitAudioContext)(); const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = 220; g.gain.value = 0.06; o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.25); } catch {} }
@@ -714,7 +731,7 @@ function registrarVenta(pago, recibido){
   Store.put('tickets', id, data);
   // si no alcanzan las piezas sueltas, se abre una caja automáticamente
   const usa = new Map(); for (const i of items){ if (i.v) continue; for (const c of (i.rc || [{p:i.p, q:i.q}])) usa.set(c.p, r3((usa.get(c.p)||0) + c.q)); }
-  for (const [pid, q] of usa){ const s = S.prods.get(pid), b = s && cajaDe(pid); if (!b) continue; const falta = q - num(s.existencia); if (falta > 0) desarmar(b, Math.ceil(falta/num(b.abre.n) - 1e-9), true); }
+  for (const [pid, q] of usa) if (cajasDe(pid).length) asegurar(pid, q);
   for (const i of items){ if (i.v) continue; if (i.rc){ for (const c of i.rc) P.addStock(c.p, -c.q, c.q); P.addStock(i.p, 0, i.q); } else P.addStock(i.p, -i.q, i.q); }
   S.cart = []; S.mayTicket = false; S.ult = null; S.pendAut = null; S.autEx.clear(); saveCart();
   renderAll();
@@ -1560,7 +1577,9 @@ function renderInventario(){
         </div>
         ${(() => { const cajas = all.filter(b => b.abre && S.prods.get(b.abre.p)).sort((a,b)=>a.nombre.localeCompare(b.nombre,'es')); if (!cajas.length) return '';
           const sube = sueltosPorSubir();
-          return `<div class="card stack"><div><h3>Abrir cajas en piezas sueltas</h3>${sube.length?`<div class="banner warn" style="margin-top:8px"><p>Subió el costo de ${sube.length} caja${sube.length>1?'s':''}. Revisa el precio de la pieza suelta.</p><button class="btn sm" id="btnSugSueltos">Revisar precios</button></div>`:''}<p class="muted small" style="margin-top:4px">Pasa cajetillas o cajas cerradas a piezas para venderlas sueltas. Al vender, si ya no hay sueltas, se abre una sola.</p></div>
+          const neg = [...new Set(cajas.map(b => b.abre.p))].map(id => S.prods.get(id)).filter(sp => sp && num(sp.existencia) < 0);
+          const negTxt = neg.map(sp => `${esc(sp.nombre)} (${qtyFmt(num(sp.existencia), sp.unidad)})`).join(', ');
+          return `<div class="card stack"><div><h3>Abrir cajas en piezas sueltas</h3>${neg.length?`<div class="banner bad" style="margin-top:8px"><p><b>Sueltos en negativo:</b> ${negTxt}. Pasa cuando se vendieron más piezas de las que había abiertas (por ejemplo, dos equipos vendiendo lo último a la vez). Ábrelas de las cajas en existencia para que cuadre; si no hay cajas en el sistema, registra la compra o ajusta el conteo.</p><button class="btn sm" id="btnCubrirNeg">Cubrir con cajas</button></div>`:''}${sube.length?`<div class="banner warn" style="margin-top:8px"><p>Subió el costo de ${sube.length} caja${sube.length>1?'s':''}. Revisa el precio de la pieza suelta.</p><button class="btn sm" id="btnSugSueltos">Revisar precios</button></div>`:''}<p class="muted small" style="margin-top:4px">Pasa cajetillas o cajas cerradas a piezas para venderlas sueltas. Al vender, si ya no hay sueltas, se abre una sola.</p></div>
           <div class="tablewrap"><table><thead><tr><th>Caja</th><th class="r">Hay</th><th>Se vuelve</th><th class="r">Sueltas</th><th></th></tr></thead><tbody>${cajas.map(b => { const sp = S.prods.get(b.abre.p); return `<tr><td>${esc(b.nombre)}</td><td class="r num">${qtyFmt(num(b.existencia), b.unidad)}</td><td class="small">${num(b.abre.n)} × ${esc(sp.nombre)} · ${money(sp.precio)}${num(b.abre.cRef)>0 && P.costoRef(b) > num(b.abre.cRef)+0.005 ? ` <span class="chip warn">sugerido ${money(precioSugSuelto(b))}</span>` : ''}</td><td class="r num">${qtyFmt(num(sp.existencia), sp.unidad)}</td>
             <td class="r" style="white-space:nowrap"><input type="number" min="1" step="1" value="1" data-abq="${esc(b.id)}" style="width:64px" aria-label="Cajas a abrir"> <button class="btn sm" data-abrir="${esc(b.id)}" ${num(b.existencia)>=1?'':'disabled'}>Abrir</button></td></tr>`; }).join('')}</tbody></table></div></div>`; })()}
         <div class="card stack">
@@ -1583,7 +1602,12 @@ function renderInventario(){
   };
   bindPicker('#ajProd', '#ajRes', p => { S.selAj = p.id; $('#ajProd').value = p.nombre; $('#ajQ').value = num(p.existencia); $('#ajQ').focus(); $('#ajQ').select(); });
   const bss = $('#btnSugSueltos'); if (bss) bss.onclick = () => sugerirSueltos();
-  $$('[data-abrir]').forEach(bt => bt.onclick = () => { const b = S.prods.get(bt.dataset.abrir); const inp = $(`[data-abq="${CSS.escape(bt.dataset.abrir)}"]`); const k = desarmar(b, Math.max(1, Math.floor(num(inp?.value)||1)));
+  const bcn = $('#btnCubrirNeg'); if (bcn) bcn.onclick = () => {
+    const ids = [...new Set(P.all().filter(b => b.abre).map(b => b.abre.p))].filter(id => num(S.prods.get(id)?.existencia) < 0);
+    let k = 0, quedan = []; for (const id of ids){ k += asegurar(id, 0, false); const sp = S.prods.get(id); if (num(sp.existencia) < 0) quedan.push(sp.nombre); }
+    toast(k ? `Se abri${k>1?'eron':'ó'} ${k} caja${k>1?'s':''}${quedan.length ? '. Siguen en negativo: '+quedan.join(', ')+' (no hay cajas en el sistema)' : ''}` : 'No hay cajas en existencia para cubrirlos. Registra la compra o ajusta el conteo.');
+    renderAll(); };
+  $$('[data-abrir]').forEach(bt => bt.onclick = () => { const b = S.prods.get(bt.dataset.abrir); const inp = $(`[data-abq="${CSS.escape(bt.dataset.abrir)}"]`); const kq = Math.max(1, Math.floor(num(inp?.value)||1)); asegurar(b.id, kq, false); const k = desarmar(S.prods.get(b.id), kq);
     if (k) { const sp = S.prods.get(b.abre.p); toast(`Se abri${k>1?'eron':'ó'} ${k}: +${qtyFmt(k*num(b.abre.n), sp?.unidad)} de ${sp?.nombre}`); renderAll(); sugerirSueltos([S.prods.get(b.id)]); } else toast('No hay cajas cerradas en existencia.'); });
   $('#ajGuardar').onclick = () => {
     const p = S.prods.get(S.selAj); if (!p){ $('#ajProd').focus(); toast('Elige un producto.'); return; }
