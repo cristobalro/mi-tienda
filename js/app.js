@@ -4,7 +4,7 @@
    ===================================================================== */
 (() => {
 "use strict";
-const APP_VERSION = '1.5.5';
+const APP_VERSION = '1.5.6';
 
 /* ================= utilidades ================= */
 const $ = (s, el=document) => el.querySelector(s);
@@ -2219,6 +2219,23 @@ function showView(v){
 }
 window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (v && v !== S.view && !v.startsWith('conectar')) showView(v); });
 function renderHeader(){ $('#storeName').textContent = S.cfg.nombre || 'Mi tienda'; document.title = (S.cfg.nombre || 'Mi tienda') + ' · Punto de venta'; $('#todayLbl').textContent = new Date().toLocaleDateString('es-MX',{weekday:'long', day:'numeric', month:'long'}); }
+/* Redibuja una sección sin perder lo que el usuario ya escribió en ella (y sin quitarle el cursor).
+   Así los cambios que llegan de otros equipos no borran la apertura, el corte ni otros datos a medio capturar. */
+function conservar(sel, fn){
+  const box = $(sel); const vals = [];
+  if (box) for (const el of box.querySelectorAll('input[id],select[id],textarea[id]')){
+    if (el.type === 'checkbox' || el.type === 'radio'){ if (el.checked !== el.defaultChecked) vals.push([el.id, 'c', el.checked]); }
+    else if (el.tagName === 'SELECT'){ const d = [...el.options].findIndex(o => o.defaultSelected); if (el.selectedIndex !== Math.max(0, d)) vals.push([el.id, 'v', el.value]); }
+    else if (el.type !== 'file' && el.value !== el.defaultValue) vals.push([el.id, 'v', el.value]);
+  }
+  const a = document.activeElement, foco = a && box && box.contains(a) && a.id ? a.id : null;
+  let ss = null; try { if (foco) ss = [a.selectionStart, a.selectionEnd]; } catch {}
+  fn();
+  for (const [id, k, v] of vals){ const el = document.getElementById(id); if (!el) continue;
+    if (k === 'c') el.checked = v; else el.value = v;
+    if (el.type === 'number') el.dispatchEvent(new Event('input', {bubbles:true})); }
+  if (foco){ const el = document.getElementById(foco); if (el && document.activeElement !== el){ el.focus(); try { if (ss && ss[0] != null) el.setSelectionRange(ss[0], ss[1]); } catch {} } }
+}
 function typingIn(sel){ const a = document.activeElement; return !!(a && a.closest && a.closest(sel) && (a.tagName === 'INPUT' || a.tagName === 'SELECT' || a.tagName === 'TEXTAREA')); }
 /* Barra para ver una empresa o las dos (pantallas de administración) */
 const EMP_VIEWS = ['compras','inventario','productos','gastos','reportes'];
@@ -2232,15 +2249,15 @@ $('#empBar').addEventListener('click', e => { const b = e.target.closest('[data-
 function renderView(force){
   const v = S.view;
   renderEmpBar();
-  if (v === 'vender'){ renderCajaCerrada(); renderChips(); renderGrid(); renderCart(); }
-  else if (v === 'caja'){ if (force || !typingIn('#cajaCols')) renderCaja(); else renderVentasHoy(); }
-  else if (v === 'compras'){ if (force || !typingIn('#comprasBox')) renderCompras(); }
-  else if (v === 'inventario'){ if (force || !typingIn('#invBox')) renderInventario(); }
-  else if (v === 'productos') renderProductos();
-  else if (v === 'gastos'){ if (force || !typingIn('#gastosBox')) renderGastos(); }
-  else if (v === 'reportes'){ renderVivo(); if (force || !typingIn('#v-reportes')) loadReporte(); }
-  else if (v === 'historial'){ if (force || !typingIn('#histBox')) renderHistorial(); }
-  else if (v === 'ajustes'){ if (force || !typingIn('#ajustesBox')) renderAjustes(); }
+  if (v === 'vender'){ if (force || !typingIn('#cajaCerrada')) conservar('#cajaCerrada', renderCajaCerrada); renderChips(); renderGrid(); renderCart(); }
+  else if (v === 'caja'){ if (force || !typingIn('#cajaCols')) conservar('#v-caja', renderCaja); else renderVentasHoy(); }
+  else if (v === 'compras'){ if (force || !typingIn('#comprasBox')) conservar('#comprasBox', renderCompras); }
+  else if (v === 'inventario'){ if (force || !typingIn('#invBox')) conservar('#invBox', renderInventario); }
+  else if (v === 'productos') conservar('#v-productos', renderProductos);
+  else if (v === 'gastos'){ if (force || !typingIn('#gastosBox')) conservar('#gastosBox', renderGastos); }
+  else if (v === 'reportes'){ renderVivo(); if (force || !typingIn('#v-reportes')) conservar('#v-reportes', loadReporte); }
+  else if (v === 'historial'){ if (force || !typingIn('#histBox')) conservar('#histBox', renderHistorial); }
+  else if (v === 'ajustes'){ if (force || !typingIn('#ajustesBox')) conservar('#ajustesBox', renderAjustes); }
 }
 let rq = 0;
 function renderAll(){ cancelAnimationFrame(rq); rq = requestAnimationFrame(() => { renderHeader(); renderView(false); syncUI(); }); }
